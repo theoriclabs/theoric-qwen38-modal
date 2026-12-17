@@ -77,13 +77,24 @@ def _benchmark_on_active_gpu() -> dict:
     from vllm.models.qwen3_5.common.fused_gdn_gated_norm import (
         fused_gdn_gated_rms_norm as vllm_fggn,
     )
+    from vllm._custom_ops import reshape_and_cache_flash as vllm_reshape_and_cache
+    from vllm.vllm_flash_attn import flash_attn_varlen_func
+    try:
+        from vllm.vllm_flash_attn import get_scheduler_metadata as fa_get_sched_meta
+    except Exception:
+        fa_get_sched_meta = None
 
     def vllm_silu_call(gu: torch.Tensor) -> torch.Tensor:
         out_s = torch.empty((gu.shape[0], gu.shape[1] // 2), dtype=gu.dtype, device=gu.device)
         torch.ops._C.silu_and_mul(out_s, gu)
         return out_s
 
+    def vllm_sig_call(ao: torch.Tensor, go: torch.Tensor) -> torch.Tensor:
+        r = vllm_sig_gate_mul(ao, go)
+        return r[0] if isinstance(r, tuple) else r
+
     l2_flush = torch.empty((24 * 1024 * 1024,), dtype=torch.float32, device=device)
+    kv_unit_scale = torch.ones((1,), dtype=torch.float32, device=device)
 
     def bench_us(fn, *, cold_l2: bool, warmup: int = 15, iters: int = 100) -> float:
         for _ in range(warmup):
@@ -194,6 +205,32 @@ def _benchmark_on_active_gpu() -> dict:
         torch.testing.assert_close(rk.float(), ok.float(), rtol=1.6e-2, atol=3.5e-2)
         torch.testing.assert_close(rg.float(), og.float(), rtol=1.6e-2, atol=3.5e-2)
 
+        # Verify Target 1 (`qkv_rmsnorm_mrope_kvcache`) across BOTH block_size=16 AND vLLM's block_size=832 + PAD_SLOT_ID=-1!
+        vi_v = qkv_attn[:, 13312:14336]
+        for blk_sz in (16, 832):
+            kc_ref = torch.zeros((4, blk_sz, 4, 256), dtype=torch.bfloat16, device=device)
+            vc_ref = torch.zeros((4, blk_sz, 4, 256), dtype=torch.bfloat16, device=device)
+            kc_opt = kc_ref.clone()
+            vc_opt = vc_ref.clone()
+            kv_slots = torch.arange(3, 3 + B, dtype=torch.int64, device=device)
+            if B > 1:
+                kv_slots[-1] = -1  # verify PAD_SLOT_ID = -1 safety!
+            rq2, rk2, rg2 = vllm_qk_rope_gate(
+                qg_v, ki_v, wq, wk, cos_sin, pos_2d, 1e-6, 24, 4, 256, 64, mrope_section=[11, 11, 10], norm_beta=1.0
+            )
+            vllm_reshape_and_cache(rk2.view(B, 4, 256), vi_v.view(B, 4, 256), kc_ref, vc_ref, kv_slots, "auto", kv_unit_scale, kv_unit_scale)
+            oq2, og2 = tq.qkv_rmsnorm_mrope_kvcache(
+                qg_v, ki_v, vi_v, wq, wk, cos_sin, pos_2d, kc_opt, vc_opt, kv_slots, 1e-6
+            )
+            torch.testing.assert_close(rq2.float(), oq2.float(), rtol=1.6e-2, atol=3.5e-2)
+            torch.testing.assert_close(rg2.float(), og2.float(), rtol=1.6e-2, atol=3.5e-2)
+            torch.testing.assert_close(kc_ref.float(), kc_opt.float(), rtol=1.6e-2, atol=3.5e-2)
+            torch.testing.assert_close(vc_ref, vc_opt, rtol=0.0, atol=0.0)
+
+        kc_b = torch.zeros((4, 16, 4, 256), dtype=torch.bfloat16, device=device)
+        vc_b = torch.zeros((4, 16, 4, 256), dtype=torch.bfloat16, device=device)
+        kv_slots_b = torch.arange(1, 1 + B, dtype=torch.int64, device=device)
+
         raw_sg = vllm_sig_gate_mul(attn_o, attn_g)
         rsg = raw_sg[0] if isinstance(raw_sg, tuple) else raw_sg
         torch.testing.assert_close(rsg.float(), tq.attn_sigmoid_gate(attn_o, attn_g).float(), rtol=1.6e-2, atol=3.5e-2)
@@ -225,6 +262,12 @@ def _benchmark_on_active_gpu() -> dict:
             ("qk_rmsnorm_mrope_gate (vs Triton)", 16,
              lambda: vllm_qk_rope_gate(qg_v, ki_v, wq, wk, cos_sin, pos_2d, 1e-6, 24, 4, 256, 64, mrope_section=[11, 11, 10], norm_beta=1.0),
              lambda: q38._op_qk_rmsnorm_mrope_flex(qg_v, ki_v, wq, wk, cos_sin, pos_2d, 1e-6)),
+            ("qkv_mrope_kvcache (2->1 vs vLLM)", 16,
+             lambda: (
+                 vllm_qk_rope_gate(qg_v, ki_v, wq, wk, cos_sin, pos_2d, 1e-6, 24, 4, 256, 64, mrope_section=[11, 11, 10], norm_beta=1.0),
+                 vllm_reshape_and_cache(rk.view(B, 4, 256), vi_v.view(B, 4, 256), kc_b, vc_b, kv_slots_b, "auto", kv_unit_scale, kv_unit_scale),
+             ),
+             lambda: q38._op_qkv_mrope_kvcache_flex(qg_v, ki_v, vi_v, wq, wk, cos_sin, pos_2d, kc_b, vc_b, kv_slots_b, 1e-6)),
             ("attn_sigmoid_gate (vs Triton)", 16,
              lambda: vllm_sig_gate_mul(attn_o, attn_g),
              lambda: q38._op_sigmoid_gate(attn_o, attn_g, 6144)),
@@ -253,6 +296,142 @@ def _benchmark_on_active_gpu() -> dict:
             )
         report["batches"][str(B)] = b_res
 
+    # ---- Full-Attention 16-Layer Pipeline: Stock 4-Op vs All-Fused 2-Kernel vs Hybrid vs Adaptive Best ----
+    fa_ver = 3 if cap[0] == 9 else 2
+    print(f"\n================ 16-Layer Full-Attention Pipeline (FA{fa_ver} vs All-Fused 2-Kernel vs Hybrid) ================")
+    print(
+        f"{'(B, L)':13s} | {'Stock 4-Op (80k)':>18s} | {'All-Fused 2-K (32k)':>22s} | "
+        f"{'Hybrid FA+KV (64k)':>22s} | {'Adaptive Best':>24s}"
+    )
+    print("-" * 110)
+    full_attn_rows = {}
+    wq = torch.randn((256,), dtype=torch.bfloat16, device=device) * 0.2
+    wk = torch.randn((256,), dtype=torch.bfloat16, device=device) * 0.2
+    cos_sin = torch.randn((16384, 64), dtype=torch.bfloat16, device=device)
+
+    for B, L in [(1, 128), (1, 512), (1, 1024), (1, 4096), (8, 128), (8, 256), (8, 512), (8, 4096)]:
+        blk_sz = 16
+        pages = (L + blk_sz - 1) // blk_sz
+        n_blks = B * pages + 4
+        qkv_16 = [torch.randn((B, 14336), dtype=torch.bfloat16, device=device) * 0.5 for _ in range(16)]
+        kc_16 = [torch.randn((n_blks, blk_sz, 4, 256), dtype=torch.bfloat16, device=device) * 0.5 for _ in range(16)]
+        vc_16 = [torch.randn((n_blks, blk_sz, 4, 256), dtype=torch.bfloat16, device=device) * 0.5 for _ in range(16)]
+        bt = torch.arange(1, 1 + B * pages, dtype=torch.int32, device=device).view(B, pages)
+        seq_t = torch.full((B,), L, dtype=torch.int32, device=device)
+        last_pg = (L - 1) // blk_sz
+        last_off = (L - 1) % blk_sz
+        slots_t = (bt[:, last_pg].to(torch.int64) * blk_sz + last_off).contiguous()
+        pos_b = torch.full((3, B), L - 1, dtype=torch.int64, device=device)
+        cu_q = torch.arange(0, B + 1, dtype=torch.int32, device=device)
+        sched_meta = None
+        if fa_ver == 3 and fa_get_sched_meta is not None:
+            try:
+                sched_meta = fa_get_sched_meta(
+                    batch_size=B, max_seqlen_q=1, max_seqlen_k=L,
+                    num_heads_q=24, num_heads_kv=4, headdim=256,
+                    cache_seqlens=seq_t, qkv_dtype=torch.bfloat16,
+                    headdim_v=256, cu_seqlens_q=cu_q, page_size=blk_sz, causal=True,
+                )
+            except Exception:
+                sched_meta = None
+        fa_ao = [torch.empty((B, 24, 256), dtype=torch.bfloat16, device=device) for _ in range(16)]
+        out_2k = [torch.empty((B, 6144), dtype=torch.bfloat16, device=device) for _ in range(16)]
+        ns = tq.select_gqa_num_splits(B, L)
+
+        def run_stock_16():
+            last = None
+            for i in range(16):
+                qkv = qkv_16[i]
+                qo, ko, go = vllm_qk_rope_gate(
+                    qkv[:, :12288], qkv[:, 12288:13312], wq, wk, cos_sin, pos_b,
+                    1e-6, 24, 4, 256, 64, mrope_section=[11, 11, 10], norm_beta=1.0,
+                )
+                vllm_reshape_and_cache(ko.view(B, 4, 256), qkv[:, 13312:14336].view(B, 4, 256), kc_16[i], vc_16[i], slots_t, "auto", kv_unit_scale, kv_unit_scale)
+                kw = {"scheduler_metadata": sched_meta} if fa_ver == 3 else {}
+                ao = flash_attn_varlen_func(
+                    q=qo.view(B, 24, 256), k=kc_16[i], v=vc_16[i],
+                    max_seqlen_q=1, cu_seqlens_q=cu_q, max_seqlen_k=L, seqused_k=seq_t,
+                    softmax_scale=1.0 / 16.0, causal=True, block_table=bt, out=fa_ao[i], fa_version=fa_ver, **kw,
+                ).view(B, 6144)
+                last = vllm_sig_call(ao, go)
+            return last
+
+        def run_2kernel_16():
+            for i in range(16):
+                qkv = qkv_16[i]
+                qo, go = q38._op_qkv_mrope_kvcache_flex(
+                    qkv[:, :12288], qkv[:, 12288:13312], qkv[:, 13312:14336],
+                    wq, wk, cos_sin, pos_b, kc_16[i], vc_16[i], slots_t, 1e-6,
+                )
+                q38._op_paged_gqa_decode(qo, kc_16[i], vc_16[i], bt, seq_t, go, out_2k[i], ns, 1.0 / 16.0)
+            return out_2k[15]
+
+        def run_hybrid_16():
+            last = None
+            for i in range(16):
+                qkv = qkv_16[i]
+                qo, go = q38._op_qkv_mrope_kvcache_flex(
+                    qkv[:, :12288], qkv[:, 12288:13312], qkv[:, 13312:14336],
+                    wq, wk, cos_sin, pos_b, kc_16[i], vc_16[i], slots_t, 1e-6,
+                )
+                kw = {"scheduler_metadata": sched_meta} if fa_ver == 3 else {}
+                ao = flash_attn_varlen_func(
+                    q=qo.view(B, 24, 256), k=kc_16[i], v=vc_16[i],
+                    max_seqlen_q=1, cu_seqlens_q=cu_q, max_seqlen_k=L, seqused_k=seq_t,
+                    softmax_scale=1.0 / 16.0, causal=True, block_table=bt, out=fa_ao[i], fa_version=fa_ver, **kw,
+                ).view(B, 6144)
+                q38._op_sigmoid_gate_inplace(ao, go, 6144)
+                last = ao
+            return last
+
+        ref_15 = run_stock_16()
+        opt_2k_15 = run_2kernel_16()
+        opt_hyb_15 = run_hybrid_16()
+        torch.testing.assert_close(ref_15.float(), opt_2k_15.float(), rtol=2e-2, atol=4e-2)
+        torch.testing.assert_close(ref_15.float(), opt_hyb_15.float(), rtol=2e-2, atol=4e-2)
+
+        def bench_graph1_cold_us(fn, warmup: int = 8, iters: int = 40) -> float:
+            for _ in range(warmup):
+                fn()
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                fn()
+            for _ in range(warmup):
+                g.replay()
+            torch.cuda.synchronize()
+            starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+            ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+            for i in range(iters):
+                l2_flush.zero_()
+                starts[i].record()
+                g.replay()
+                ends[i].record()
+            torch.cuda.synchronize()
+            ts = sorted(s.elapsed_time(e) * 1000.0 for s, e in zip(starts, ends))
+            mid = len(ts) // 2
+            return round(sum(ts[mid - 6 : mid + 6]) / 12.0, 2)
+
+        t_stock = bench_graph1_cold_us(run_stock_16)
+        t_2k = bench_graph1_cold_us(run_2kernel_16)
+        t_hyb = bench_graph1_cold_us(run_hybrid_16)
+        pick_2k = tq.should_use_custom_gqa_decode(B, L, "auto")
+        t_adapt = t_2k if pick_2k else t_hyb
+        saved = t_stock - t_adapt
+        full_attn_rows[f"B={B},L={L}"] = {
+            "stock_us": t_stock, "all_fused_2k_us": t_2k, "hybrid_us": t_hyb,
+            "adaptive_mode": "2kernel" if pick_2k else "hybrid",
+            "adaptive_us": t_adapt, "saved_us_per_tok": round(saved, 2),
+            "adaptive_speedup": round(t_stock / t_adapt, 2),
+        }
+        print(
+            f"B={B:2d}, L={L:4d}  | {t_stock:15.2f} us | {t_2k:11.2f} us ({t_stock/t_2k:4.2f}x) | "
+            f"{t_hyb:11.2f} us ({t_stock/t_hyb:4.2f}x) | {-saved:+7.1f} us/tok ({t_stock/t_adapt:4.2f}x)"
+        )
+        del qkv_16, kc_16, vc_16, fa_ao, out_2k
+        torch.cuda.empty_cache()
+
+    report["full_attn_16layer"] = full_attn_rows
     return report
 
 

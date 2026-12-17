@@ -24,15 +24,19 @@ from .ext import (
     get_patch_stats,
     install_sglang_qwen38_patch,
     install_vllm_qwen38_patch,
+    paged_gqa_decode,
     qk_rmsnorm_mrope_gate,
+    qkv_rmsnorm_mrope_kvcache,
     reset_patch_stats,
     rmsnorm_1in,
     rmsnorm_gated_silu,
+    select_gqa_num_splits,
+    should_use_custom_gqa_decode,
     sliced_swiglu,
 )
 from .precompile import precompile
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 patch_vllm = install_vllm_qwen38_patch
 patch_sglang = install_sglang_qwen38_patch
@@ -57,6 +61,10 @@ __all__ = [
     "causal_conv1d_update_silu",
     "rmsnorm_gated_silu",
     "qk_rmsnorm_mrope_gate",
+    "qkv_rmsnorm_mrope_kvcache",
+    "paged_gqa_decode",
+    "select_gqa_num_splits",
+    "should_use_custom_gqa_decode",
     "sliced_swiglu",
     "attn_sigmoid_gate",
 ]

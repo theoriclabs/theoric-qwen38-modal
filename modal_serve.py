@@ -3,8 +3,9 @@
 
 Shows the zero-code 3-line Modal Image integration (`pip install` + `theoric-qwen38-precompile`
 + `THEORIC_QWEN38_PATCH=1`): `vllm serve` automatically loads the prebuilt `sm_90a`/`sm_100a`
-extension in ~15 ms inside its GPU worker process and captures all 8 optimized kernels + the
-4-into-1 Gated DeltaNet super-kernel into FULL CUDA graphs.
+extension in ~5 ms inside its GPU worker process and captures all 10 optimized CUDA kernel families
+(including the 4-into-1 Gated DeltaNet super-kernel, `qkv_rmsnorm_mrope_kvcache`, and adaptive
+`paged_gqa_decode`) into FULL CUDA graphs.
 
 Usage:
     modal serve modal_serve.py
@@ -45,6 +46,7 @@ vllm_image = (
     .env({
         "HF_HOME": "/hf-cache",
         "THEORIC_QWEN38_PATCH": "1",
+        "THEORIC_QWEN38_FULL_ATTN": "auto",
     })
 )
 

@@ -145,8 +145,10 @@ def main():
     if mode == "theoric":
         # `.pth` hook automatically patches SGLang's spawned Scheduler GPU worker!
         os.environ["THEORIC_QWEN38_PATCH"] = "sglang"
+        os.environ["THEORIC_STATS_DIR"] = "/tmp/theoric_sgl_stats"
     else:
         os.environ.pop("THEORIC_QWEN38_PATCH", None)
+        os.environ.pop("THEORIC_STATS_DIR", None)
 
     raw_kw = {
         "model_path": "Qwen/Qwen3.8-27B",
@@ -187,7 +189,12 @@ def main():
             "pure_decode_tok_s": round((B * (gl - gs)) / ds, 2),
         }
     eng.shutdown()
-    json.dump({"gens": gens, "tp": tp}, open(out_path, "w"))
+    sgl_stats = []
+    if mode == "theoric" and os.path.isdir("/tmp/theoric_sgl_stats"):
+        import glob
+        for sp in sorted(glob.glob("/tmp/theoric_sgl_stats/worker_*.json")):
+            sgl_stats.append(json.load(open(sp)))
+    json.dump({"gens": gens, "tp": tp, "stats": sgl_stats}, open(out_path, "w"))
 
 if __name__ == "__main__":
     main()
@@ -198,6 +205,8 @@ def _print_summary(label: str, stock: dict, theoric: dict) -> dict:
     exact = sum(1 for a, b in zip(stock["gens"], theoric["gens"]) if a["text"] == b["text"])
     print(f"\n==================== {label} Qwen/Qwen3.8-27B H200 Summary ====================")
     print(f"Greedy 128-token exact prompt matches: {exact}/{len(stock['gens'])}")
+    if theoric.get("stats"):
+        print(f"Patched worker dispatch stats: {json.dumps(theoric['stats'])}")
     print(f"{'Batch':>5s} | {'Stock E2E':>12s} | {'Theoric E2E':>12s} | {'E2E Gain':>9s} | {'Decode Step (Stock -> Ours)':>32s}")
     print("-" * 82)
     rows = {}

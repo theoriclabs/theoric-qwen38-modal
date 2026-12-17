@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "theoric-qwen38"
-version = "0.2.0"
+version = "0.3.0"
 description = "TSim-optimized Hopper (sm_90a) & Blackwell (sm_100a) CUDA kernels and drop-in Modal / vLLM / SGLang patcher for Qwen/Qwen3.8-27B"
 readme = "README.md"
 license = {text = "Apache-2.0"}

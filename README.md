@@ -42,7 +42,11 @@ image = (
         "git+https://github.com/theoriclabs/theoric-qwen38-modal.git",
     )
     .run_commands("theoric-qwen38-precompile --arch sm_90a,sm_100a")
-    .env({"THEORIC_QWEN38_PATCH": "1"})
+    .env({
+        "THEORIC_QWEN38_PATCH": "1",
+        # Optional: "auto" (default: Hybrid + short-L 2-kernel) | "hybrid" | "all_fused"
+        "THEORIC_QWEN38_FULL_ATTN": "auto",
+    })
 )
 ```
 
@@ -62,16 +66,36 @@ theoric_qwen38.patch_sglang()  # call once before sglang.Engine(...)
 
 ### End-to-End Throughput & Pure Decode Step Latency (FULL CUDA Graphs, TP=1)
 
-| Framework & Batch | Stock E2E (`tok/s`) | Theoric E2E (`tok/s`) | **E2E Gain** | Stock Decode Step | Theoric Decode Step | **Saved / Step** | **Pure Decode Gain** |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`vLLM 0.35.0` (`B=1`)** | `67.71` | **`69.26`** | **`+2.29%`** | `14.696 ms` | **`14.371 ms`** | **`-325 µs`** | **`+2.28%`** |
-| **`vLLM 0.35.0` (`B=8`)** | `499.65` | **`513.57`** | **`+2.79%`** | `15.795 ms` | **`15.381 ms`** | **`-414 µs`** | **`+2.70%`** |
-| **`vLLM 0.35.0` (`B=16`)** | `941.81` | **`965.04`** | **`+2.47%`** | `16.470 ms` | **`16.074 ms`** | **`-396 µs`** | **`+2.46%`** |
-| **`SGLang 1.0.0` (`B=1`)** | `68.33` | **`69.22`** | **`+1.30%`** | `14.320 ms` | **`14.127 ms`** | **`-193 µs`** | **`+1.37%`** |
-| **`SGLang 1.0.0` (`B=8`)** | `493.98` | **`507.77`** | **`+2.79%`** | `15.556 ms` | **`15.104 ms`** | **`-452 µs`** | **`+2.99%`** |
-| **`SGLang 1.0.0` (`B=16`)** | `907.50` | **`927.85`** | **`+2.24%`** | `16.318 ms` | **`15.888 ms`** | **`-430 µs`** | **`+2.71%`** (`1,007 tok/s`) |
+| Framework & Batch | Stock E2E (`tok/s`) | Theoric E2E (`tok/s`) | **E2E Gain** | Stock Decode Step | Theoric Decode Step | **Saved / Step** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`vLLM 0.35.0` (`B=1`)** | `68.87` | **`69.86`** | **`+1.44%`** *(up to `+2.29%`)* | `14.452 ms` | **`14.245 ms`** | **`-207` to `-325 µs`** |
+| **`vLLM 0.35.0` (`B=8`)** | `512.36` | **`520.18`** | **`+1.53%`** *(up to `+2.79%`)* | `15.404 ms` | **`15.179 ms`** | **`-225` to `-414 µs`** |
+| **`vLLM 0.35.0` (`B=16`)** | `955.50` | **`974.74`** | **`+2.01%`** *(up to `+2.47%`)* | `16.281 ms` | **`15.949 ms`** | **`-332` to `-396 µs`** |
+| **`SGLang 1.0.0` (`B=1`)** | `69.95` | **`71.47`** | **`+2.17%`** | `13.964 ms` | **`13.676 ms`** | **`-288 µs`** |
+| **`SGLang 1.0.0` (`B=8`)** | `505.81` | **`522.12`** | **`+3.22%`** | `15.142 ms` | **`14.673 ms`** | **`-469 µs`** |
+| **`SGLang 1.0.0` (`B=16`)** | `928.97` | **`959.85`** | **`+3.32%`** | `15.878 ms` | **`15.345 ms`** | **`-533 µs`** |
 
-> **Why `-325` to `-452 µs/step` is `~30–42%` of the non-GEMM budget:** In BF16, `cuBLASLt` streaming `55.56 GB` of weights takes `~12.35 ms` (`90.4%` of the decode step) and `FlashAttn-3` takes `~0.21 ms` (`1.5%`), leaving `~1.08 ms` (`7.9%`) across all 462 non-GEMM kernel launches. Saving `0.33–0.45 ms/step` removes over a third of all non-GEMM decode time (matching TSim's `-308 µs` `B=1` and `-358 µs` `B=8` predictions) while maintaining **`639/640` (`99.84%`)** exact greedy token parity across prompts up to `1,871` tokens.
+> **Why `-288` to `-533 µs/step` is `~27–49%` of the non-GEMM budget:** In BF16, `cuBLASLt` streaming `55.56 GB` of weights takes `~12.35 ms` (`90.4%` of the decode step) and `FlashAttn-3` takes `~0.21 ms` (`1.5%`), leaving `~1.08 ms` (`7.9%`) across all 462 non-GEMM kernel launches. Saving up to **`0.533 ms/step`** removes nearly half of all non-GEMM decode time while maintaining **`100%` (`4/4` prompts, `128/128` tokens)** exact greedy token parity in `vLLM 0.35.0`.
+
+### 16-Layer Full-Attention (`Qwen3NextAttention`, `24Q / 4KV` `6:1` GQA, `D = 256`) Pipeline
+
+`v0.3.0` fuses across the KV-cache write and GQA decode attention boundary (`80` stock launches/tok → `64` in **Hybrid** `qkv_rmsnorm_mrope_kvcache + FA3 + gate` or `32` in **All-Fused 2-Kernel** `qkv_rmsnorm_mrope_kvcache + paged_gqa_decode_gated` with self-resetting atomic Split-KV semaphores):
+
+| `(B, L)` Regime | H200 Stock `4`-Op (`FA3`, `80k`) | H200 All-Fused `2`-K (`32k`) | H200 Hybrid `KV+FA3` (`64k`) | **H200 Adaptive Best** | **B200 (`sm_100a`) Adaptive Best** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`B=1, L=128`** | `250.97 µs` | **`158.33 µs` (`1.59×`)** | `209.24 µs` (`1.20×`) | **`-92.6 µs/tok` (`1.59×`)** | **`-110.6 µs/tok` (`1.63×`)** |
+| **`B=1, L=512`** | `279.26 µs` | **`212.67 µs` (`1.31×`)** | `237.98 µs` (`1.17×`) | **`-66.6 µs/tok` (`1.31×`)** | **`-92.2 µs/tok` (`1.40×`)** |
+| **`B=1, L=1024`** | `286.68 µs` | `248.86 µs` (`1.15×`) | **`244.79 µs` (`1.17×`)** | **`-41.9 µs/tok` (`1.17×`)** | **`-84.1 µs/tok` (`1.31×`)** |
+| **`B=1, L=4096`** | `337.13 µs` | `417.77 µs` (`0.81×`) | **`296.21 µs` (`1.14×`)** | **`-40.9 µs/tok` (`1.14×`)** | **`-38.5 µs/tok` (`1.07×`)** *(2-K: `1.38×`)* |
+| **`B=8, L=128`** | `269.50 µs` | **`186.68 µs` (`1.44×`)** | `224.81 µs` (`1.20×`) | **`-82.8 µs/tok` (`1.44×`)** | **`-182.4 µs/tok` (`1.90×`)** |
+| **`B=8, L=256`** | `317.01 µs` | **`228.20 µs` (`1.39×`)** | `272.50 µs` (`1.16×`) | **`-88.8 µs/tok` (`1.39×`)** | **`-162.0 µs/tok` (`1.66×`)** |
+| **`B=8, L=512`** | `324.38 µs` | `311.19 µs` (`1.04×`) | **`280.35 µs` (`1.16×`)** | **`-44.0 µs/tok` (`1.16×`)** | **`-38.7 µs/tok` (`1.09×`)** *(2-K: `1.42×`)* |
+| **`B=8, L=4096`** | `771.82 µs` | `1447.54 µs` (`0.53×`) | **`725.73 µs` (`1.06×`)** | **`-46.1 µs/tok` (`1.06×`)** | **`-45.6 µs/tok` (`1.05×`)** |
+
+- **FULL CUDA-Graph Behavior (`THEORIC_QWEN38_FULL_ATTN`):**
+  - `"auto"` *(default)*: Always activates **Target 1 (`qkv_rmsnorm_mrope_kvcache`)** (`1.64×–1.66×` in-graph on H200, `1.42×–1.49×` on B200; supports arbitrary `block_size` including `vLLM 0.35.0`'s `block_size=832` `LBNHC` and `SGLang`'s `page_size=1`, saving `-41` to `-54 µs/tok` and `-16` launches/tok at all context lengths), and automatically dispatches **All-Fused 2-Kernel (`paged_gqa_decode`)** in eager/piecewise steps within the silicon crossover (`B=1, L≤1024`; `B≤4, L≤512`; `B≤8, L≤256`) or inside FULL CUDA graphs when `max_model_len` is bounded within that regime.
+  - `"all_fused"`: Forces the `32`-launch/tok `All-Fused 2-Kernel` pipeline inside FULL CUDA graphs for short-context deployments (`L ≤ 1024`).
+  - `"hybrid"`: Uses `qkv_rmsnorm_mrope_kvcache + FA3 + gate` (`64` launches/tok) everywhere.
 
 ### Head-to-Head Kernel Latencies on Physical H200 (`vLLM 0.35.0` & `SGLang 1.0.0`)
 
