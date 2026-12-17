@@ -36,7 +36,7 @@ vllm_image = (
         str(HERE),
         remote_path="/opt/theoric-qwen38-modal",
         copy=True,
-        ignore=[".git", "__pycache__", "*.pyc", "build", "dist", "*.egg-info", "modal_*.py"],
+        ignore=[".git", "__pycache__", "*.pyc", "build", "dist", "*.egg-info", "modal_*.py", "tsim_search"],
     )
     # --- 3-line Theoric Qwen3.8-27B kernel integration ---
     .run_commands(

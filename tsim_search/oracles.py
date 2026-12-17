@@ -1,0 +1,536 @@
+"""Pure-Python (stdlib-only, zero GPU / PyTorch / NumPy required) IEEE-754 FP32 & RNE-BF16
+reference oracles and deterministic input builders for all 11 Qwen/Qwen3.8-27B decode workloads:
+
+  1. `rms_norm_1`               (64x/step) — 2-input residual add + zero-centered (1+w) RMSNorm (D=5120)
+  2. `rms_norm_3`               (64x/step) — 3-input residual add + live residual out + (1+w) RMSNorm (D=5120)
+  3. `gated_delta_rule`         (48x/step) — 16K/48V (3:1 GVA) Gated DeltaNet FP32 state recurrence (D=128)
+  4. `causal_conv1d`            (48x/step) — D=10240, K=4 causal depthwise conv1d state update + SiLU
+  5. `rmsnorm_gated_silu`       (48x/step) — 48x128 RMSNormGated x strided SiLU(Z)
+  6. `qk_rmsnorm_mrope_gate`    (16x/step) — 24Q+4K (1+w) RMSNorm + partial MRoPE [11,11,10] + gate split
+  7. `sliced_swiglu`            (64x/step) — [B, 34816] -> [B, 17408] slice + SiLU(gate) * up
+  8. `attn_sigmoid_gate`        (16x/step) — D=6144 attn_out * sigmoid(gate)
+  9. `gdn_fused_superkernel`    (48x/step) — 4-into-1 packed_ba + GDN FP32 recurrence + RMSNormGated + SiLU(Z)
+ 10. `qkv_rmsnorm_mrope_kvcache`(16x/step) — 32 warps/tok fused QKV RMSNorm + MRoPE + gate + paged KV-cache write
+ 11. `paged_gqa_decode`         (16x/step) — 6:1 GQA (24Q/4KV, D=256) paged decode + atomic Split-KV + sigmoid gate
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import struct
+from typing import Any
+
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def f32_bits(val: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", val))[0]
+
+
+def f32_round(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def f32_to_bf16_bits(x: float) -> int:
+    (w,) = struct.unpack("<I", struct.pack("<f", x))
+    if (w & 0x7FFFFFFF) > 0x7F800000:
+        return 0x7FC0
+    return ((w + 0x7FFF + ((w >> 16) & 1)) >> 16) & 0xFFFF
+
+
+def bf16_bits_to_f32(w: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", (w & 0xFFFF) << 16))[0]
+
+
+def bf16_round(x: float) -> float:
+    return bf16_bits_to_f32(f32_to_bf16_bits(x))
+
+
+def pack_bf16(xs: list[float]) -> bytes:
+    return struct.pack(f"<{len(xs)}H", *(f32_to_bf16_bits(x) for x in xs))
+
+
+def unpack_bf16(raw: bytes) -> list[float]:
+    return [bf16_bits_to_f32(w) for (w,) in struct.iter_unpack("<H", raw)]
+
+
+def pack_f32(xs: list[float]) -> bytes:
+    return struct.pack(f"<{len(xs)}f", *xs)
+
+
+def unpack_f32(raw: bytes) -> list[float]:
+    return [v for (v,) in struct.iter_unpack("<f", raw)]
+
+
+def det_uniform_bf16(seed: int, n: int, lo: float, hi: float) -> bytes:
+    out = bytearray(2 * n)
+    span = hi - lo
+    state = (seed * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+    for i in range(n):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        u = ((state >> 32) & 0xFFFFFFFF) / 4294967296.0
+        w = f32_to_bf16_bits(lo + span * u)
+        out[2 * i] = w & 0xFF
+        out[2 * i + 1] = (w >> 8) & 0xFF
+    return bytes(out)
+
+
+def det_uniform_f32(seed: int, n: int, lo: float, hi: float) -> bytes:
+    span = hi - lo
+    state = (seed * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+    vals = [0.0] * n
+    for i in range(n):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        u = ((state >> 32) & 0xFFFFFFFF) / 4294967296.0
+        vals[i] = lo + span * u
+    return struct.pack(f"<{n}f", *vals)
+
+
+def silu_f32(x: float) -> float:
+    return x / (1.0 + math.exp(-x))
+
+
+def sigmoid_f32(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+# ---------------------------------------------------------------------------
+# Exact IEEE-754 FP32 / RNE-BF16 Reference Oracles
+# ---------------------------------------------------------------------------
+
+def oracle_rms_norm_1(in0_raw: bytes, in1_raw: bytes, w_raw: bytes, batch_b: int) -> dict[str, bytes]:
+    in0 = unpack_bf16(in0_raw)
+    in1 = unpack_bf16(in1_raw)
+    w = unpack_bf16(w_raw)
+    d = 5120
+    out = [0.0] * (batch_b * d)
+    for b in range(batch_b):
+        base = b * d
+        xs = [f32_round(in0[base + i] + in1[base + i]) for i in range(d)]
+        inv_rms = 1.0 / math.sqrt(sum(x * x for x in xs) / float(d) + 1e-6)
+        for i in range(d):
+            out[base + i] = xs[i] * inv_rms * (1.0 + w[i])
+    return {"out": pack_bf16(out)}
+
+
+def oracle_rms_norm_3(
+    in0_raw: bytes, in1_raw: bytes, in2_raw: bytes, w_raw: bytes, batch_b: int
+) -> dict[str, bytes]:
+    in0 = unpack_bf16(in0_raw)
+    in1 = unpack_bf16(in1_raw)
+    in2 = unpack_bf16(in2_raw)
+    w = unpack_bf16(w_raw)
+    d = 5120
+    out_u = [0.0] * (batch_b * d)
+    out_y = [0.0] * (batch_b * d)
+    for b in range(batch_b):
+        base = b * d
+        us = [f32_round(f32_round(in1[base + i] + in2[base + i]) + in0[base + i]) for i in range(d)]
+        inv_rms = 1.0 / math.sqrt(sum(u * u for u in us) / float(d) + 1e-6)
+        for i in range(d):
+            out_u[base + i] = us[i]
+            out_y[base + i] = us[i] * inv_rms * (1.0 + w[i])
+    return {"out_u": pack_bf16(out_u), "out_y": pack_bf16(out_y)}
+
+
+def oracle_gated_delta_rule(
+    mixed_qkv_raw: bytes,
+    a_raw: bytes,
+    b_raw: bytes,
+    A_log_raw: bytes,
+    dt_bias_raw: bytes,
+    h0_raw: bytes,
+    slots_raw: bytes,
+    batch_b: int,
+    scale: float,
+    qkv_tok_stride: int = 16384,
+    state_slot_stride: int = 786432,
+) -> dict[str, bytes]:
+    qkv = unpack_bf16(mixed_qkv_raw)
+    a = unpack_bf16(a_raw)
+    b = unpack_bf16(b_raw)
+    A_log = unpack_f32(A_log_raw)
+    dt_bias = unpack_bf16(dt_bias_raw)
+    ht = list(unpack_f32(h0_raw))
+    slots = [s for (s,) in struct.iter_unpack("<i", slots_raw)]
+    o = [0.0] * (batch_b * 48 * 128)
+
+    for b_idx in range(batch_b):
+        slot = slots[b_idx]
+        if slot < 1:
+            continue
+        qkv_base = b_idx * qkv_tok_stride
+        qn_heads = []
+        kn_heads = []
+        for hk in range(16):
+            q_vec = qkv[qkv_base + hk * 128 : qkv_base + (hk + 1) * 128]
+            k_vec = qkv[qkv_base + 2048 + hk * 128 : qkv_base + 2048 + (hk + 1) * 128]
+            inv_q = scale / math.sqrt(sum(v * v for v in q_vec) + 1e-6)
+            inv_k = 1.0 / math.sqrt(sum(v * v for v in k_vec) + 1e-6)
+            qn_heads.append([v * inv_q for v in q_vec])
+            kn_heads.append([v * inv_k for v in k_vec])
+
+        slot_base = slot * state_slot_stride
+        for hv in range(48):
+            hk = hv // 3
+            qn = qn_heads[hk]
+            kn = kn_heads[hk]
+            v_vec = qkv[qkv_base + 4096 + hv * 128 : qkv_base + 4096 + (hv + 1) * 128]
+            x = a[b_idx * 48 + hv] + dt_bias[hv]
+            sp = math.log1p(math.exp(x)) if x <= 20.0 else x
+            g = math.exp(-math.exp(A_log[hv]) * sp)
+            beta = sigmoid_f32(b[b_idx * 48 + hv])
+            head_base = slot_base + hv * 16384
+            out_base = (b_idx * 48 + hv) * 128
+
+            for vr in range(128):
+                row_off = head_base + vr * 128
+                dot_hk = 0.0
+                for kc in range(128):
+                    dot_hk += (g * ht[row_off + kc]) * kn[kc]
+                delta = beta * (v_vec[vr] - dot_hk)
+                acc_o = 0.0
+                for kc in range(128):
+                    h_new = g * ht[row_off + kc] + kn[kc] * delta
+                    ht[row_off + kc] = h_new
+                    acc_o += h_new * qn[kc]
+                o[out_base + vr] = acc_o
+
+    return {"o": pack_bf16(o), "ht": pack_f32(ht)}
+
+
+def oracle_causal_conv1d(
+    x_raw: bytes,
+    w_raw: bytes,
+    conv_state_raw: bytes,
+    slots_raw: bytes,
+    o_init_raw: bytes,
+    batch_b: int,
+    x_tok_stride: int = 16384,
+    o_tok_stride: int = 16384,
+    conv_slot_stride: int = 30720,
+) -> dict[str, bytes]:
+    x = unpack_bf16(x_raw)
+    w = unpack_bf16(w_raw)
+    cs = list(unpack_bf16(conv_state_raw))
+    slots = [s for (s,) in struct.iter_unpack("<i", slots_raw)]
+    o = list(unpack_bf16(o_init_raw))
+    d = 10240
+
+    for b_idx in range(batch_b):
+        slot = slots[b_idx]
+        if slot <= 0:
+            continue
+        s_base = slot * conv_slot_stride
+        x_base = b_idx * x_tok_stride
+        o_base = b_idx * o_tok_stride
+        for c in range(d):
+            t0 = cs[s_base + c]
+            t1 = cs[s_base + d + c]
+            t2 = cs[s_base + 2 * d + c]
+            xn = x[x_base + c]
+            cs[s_base + c] = t1
+            cs[s_base + d + c] = t2
+            cs[s_base + 2 * d + c] = xn
+            wb = c * 4
+            acc = (
+                bf16_round(t0 * w[wb])
+                + bf16_round(t1 * w[wb + 1])
+                + bf16_round(t2 * w[wb + 2])
+                + bf16_round(xn * w[wb + 3])
+            )
+            o[o_base + c] = silu_f32(acc)
+
+    return {"o": pack_bf16(o), "conv_state": pack_bf16(cs)}
+
+
+def oracle_rmsnorm_gated_silu(
+    in_o_raw: bytes, w_raw: bytes, in_z_raw: bytes, batch_b: int, z_tok_stride: int = 16384
+) -> dict[str, bytes]:
+    in_o = unpack_bf16(in_o_raw)
+    w = unpack_bf16(w_raw)
+    in_z = unpack_bf16(in_z_raw)
+    out = [0.0] * (batch_b * 48 * 128)
+    for b_idx in range(batch_b):
+        for hv in range(48):
+            o_base = (b_idx * 48 + hv) * 128
+            z_base = b_idx * z_tok_stride + hv * 128
+            xs = in_o[o_base : o_base + 128]
+            inv_rms = 1.0 / math.sqrt(sum(v * v for v in xs) / 128.0 + 1e-6)
+            for i in range(128):
+                out[o_base + i] = (xs[i] * inv_rms * w[i]) * silu_f32(in_z[z_base + i])
+    return {"out": pack_bf16(out)}
+
+
+def oracle_gdn_fused_superkernel(
+    mixed_qkv_raw: bytes,
+    z_raw: bytes,
+    packed_ba_raw: bytes,
+    A_log_raw: bytes,
+    dt_bias_raw: bytes,
+    w_norm_raw: bytes,
+    h0_raw: bytes,
+    slots_raw: bytes,
+    batch_b: int,
+    scale: float,
+    qkv_tok_stride: int = 16384,
+    z_tok_stride: int = 6144,
+    state_slot_stride: int = 786432,
+) -> dict[str, bytes]:
+    ba = unpack_bf16(packed_ba_raw)
+    b_list: list[float] = []
+    a_list: list[float] = []
+    for t in range(batch_b):
+        b_list.extend(ba[t * 96 : t * 96 + 48])
+        a_list.extend(ba[t * 96 + 48 : t * 96 + 96])
+    gdn = oracle_gated_delta_rule(
+        mixed_qkv_raw,
+        pack_bf16(a_list),
+        pack_bf16(b_list),
+        A_log_raw,
+        dt_bias_raw,
+        h0_raw,
+        slots_raw,
+        batch_b,
+        scale,
+        qkv_tok_stride=qkv_tok_stride,
+        state_slot_stride=state_slot_stride,
+    )
+    normed = oracle_rmsnorm_gated_silu(gdn["o"], w_norm_raw, z_raw, batch_b, z_tok_stride=z_tok_stride)
+    return {"out": normed["out"], "ht": gdn["ht"]}
+
+
+def oracle_qk_rmsnorm_mrope_gate(
+    q_gate_raw: bytes,
+    k_in_raw: bytes,
+    wq_raw: bytes,
+    wk_raw: bytes,
+    cos_sin_raw: bytes,
+    positions_raw: bytes,
+    batch_b: int,
+    pos_stride_m: int = 64,
+    qg_stride: int = 12288,
+    k_in_stride: int = 1024,
+) -> dict[str, bytes]:
+    qg = unpack_bf16(q_gate_raw)
+    ki = unpack_bf16(k_in_raw)
+    wq = unpack_bf16(wq_raw)
+    wk = unpack_bf16(wk_raw)
+    cs = unpack_bf16(cos_sin_raw)
+    pos = [p for (p,) in struct.iter_unpack("<q", positions_raw)]
+
+    q_out = [0.0] * (batch_b * 6144)
+    k_out = [0.0] * (batch_b * 1024)
+    gate_out = [0.0] * (batch_b * 6144)
+
+    for b_idx in range(batch_b):
+        pos0 = pos[0 * pos_stride_m + b_idx]
+        pos1 = pos[1 * pos_stride_m + b_idx]
+        pos2 = pos[2 * pos_stride_m + b_idx]
+        for h in range(28):
+            if h < 24:
+                in_base = b_idx * qg_stride + h * 512
+                vec = qg[in_base : in_base + 256]
+                gate = qg[in_base + 256 : in_base + 512]
+                gate_out[b_idx * 6144 + h * 256 : b_idx * 6144 + (h + 1) * 256] = gate
+                w = wq
+            else:
+                kh = h - 24
+                in_base = b_idx * k_in_stride + kh * 256
+                vec = ki[in_base : in_base + 256]
+                w = wk
+
+            inv_rms = 1.0 / math.sqrt(sum(v * v for v in vec) / 256.0 + 1e-6)
+            normed = [v * inv_rms * (1.0 + w[i]) for i, v in enumerate(vec)]
+            out_head = list(normed)
+            for i in range(32):
+                if i % 3 == 1:
+                    p = pos1
+                elif (i % 3 == 2) and (i < 30):
+                    p = pos2
+                else:
+                    p = pos0
+                c = cs[p * 64 + i]
+                s = cs[p * 64 + 32 + i]
+                x0 = bf16_round(normed[i])
+                x1 = bf16_round(normed[i + 32])
+                out_head[i] = x0 * c - x1 * s
+                out_head[i + 32] = x1 * c + x0 * s
+
+            if h < 24:
+                q_out[b_idx * 6144 + h * 256 : b_idx * 6144 + (h + 1) * 256] = out_head
+            else:
+                kh = h - 24
+                k_out[b_idx * 1024 + kh * 256 : b_idx * 1024 + (kh + 1) * 256] = out_head
+
+    return {"q_out": pack_bf16(q_out), "k_out": pack_bf16(k_out), "gate_out": pack_bf16(gate_out)}
+
+
+def oracle_qkv_rmsnorm_mrope_kvcache(
+    q_gate_raw: bytes,
+    k_in_raw: bytes,
+    v_in_raw: bytes,
+    k_cache_init: bytes,
+    v_cache_init: bytes,
+    wq_raw: bytes,
+    wk_raw: bytes,
+    cos_sin_raw: bytes,
+    positions_raw: bytes,
+    slot_mapping_raw: bytes,
+    batch_b: int,
+    block_size: int = 16,
+    pos_stride_m: int = 64,
+) -> dict[str, bytes]:
+    qk = oracle_qk_rmsnorm_mrope_gate(
+        q_gate_raw,
+        k_in_raw,
+        wq_raw,
+        wk_raw,
+        cos_sin_raw,
+        positions_raw,
+        batch_b,
+        pos_stride_m=pos_stride_m,
+        qg_stride=12288,
+        k_in_stride=1024,
+    )
+    k_cache_exp = bytearray(k_cache_init)
+    v_cache_exp = bytearray(v_cache_init)
+    slots = [s for (s,) in struct.iter_unpack("<q", slot_mapping_raw)]
+    kv_slot_stride = 4 * 256
+    kv_block_stride = block_size * kv_slot_stride
+    num_slots = len(k_cache_init) // (2 * kv_slot_stride)
+    k_out_raw = qk["k_out"]
+
+    for b_idx, slot in enumerate(slots):
+        if slot < 0 or slot >= num_slots:
+            continue
+        blk_idx = slot // block_size
+        blk_off = slot - blk_idx * block_size
+        dst_byte = 2 * (blk_idx * kv_block_stride + blk_off * kv_slot_stride)
+        k_cache_exp[dst_byte : dst_byte + 2048] = k_out_raw[2 * (b_idx * 1024) : 2 * ((b_idx + 1) * 1024)]
+        v_cache_exp[dst_byte : dst_byte + 2048] = v_in_raw[2 * (b_idx * 1024) : 2 * ((b_idx + 1) * 1024)]
+
+    return {
+        "q_out": qk["q_out"],
+        "gate_out": qk["gate_out"],
+        "k_cache": bytes(k_cache_exp),
+        "v_cache": bytes(v_cache_exp),
+    }
+
+
+def oracle_paged_gqa_decode(
+    q_raw: bytes,
+    k_cache_raw: bytes,
+    v_cache_raw: bytes,
+    block_table_raw: bytes,
+    seqused_k_raw: bytes,
+    gate_raw: bytes,
+    batch_b: int,
+    bt_stride: int,
+    block_size: int = 16,
+    has_gate: bool = True,
+) -> dict[str, bytes]:
+    q = unpack_bf16(q_raw)
+    kc = unpack_bf16(k_cache_raw)
+    vc = unpack_bf16(v_cache_raw)
+    gate = unpack_bf16(gate_raw)
+    bt = [x for (x,) in struct.iter_unpack("<i", block_table_raw)]
+    seqused = [x for (x,) in struct.iter_unpack("<i", seqused_k_raw)]
+
+    kv_head_stride = 256
+    kv_slot_stride = 4 * 256
+    kv_block_stride = block_size * kv_slot_stride
+    scale = 1.0 / 16.0  # 1 / sqrt(256)
+    out = [0.0] * (batch_b * 24 * 256)
+
+    for b_idx in range(batch_b):
+        seq_l = seqused[b_idx]
+        for kv_h in range(4):
+            # Gather K and V tokens for this KV head
+            k_tokens: list[list[float]] = []
+            v_tokens: list[list[float]] = []
+            for t in range(seq_l):
+                phys_blk = bt[b_idx * bt_stride + (t // block_size)]
+                blk_off = t % block_size
+                base = phys_blk * kv_block_stride + blk_off * kv_slot_stride + kv_h * kv_head_stride
+                k_tokens.append(kc[base : base + 256])
+                v_tokens.append(vc[base : base + 256])
+
+            for g in range(6):
+                qh = kv_h * 6 + g
+                q_off = (b_idx * 24 + qh) * 256
+                q_vec = q[q_off : q_off + 256]
+                scores = [sum(q_vec[d] * kt[d] for d in range(256)) * scale for kt in k_tokens]
+                m = max(scores)
+                exps = [math.exp(s - m) for s in scores]
+                denom = sum(exps)
+                inv_d = 1.0 / denom
+                for d in range(256):
+                    acc = sum(exps[t] * v_tokens[t][d] for t in range(seq_l)) * inv_d
+                    if has_gate:
+                        acc *= sigmoid_f32(gate[q_off + d])
+                    out[q_off + d] = acc
+
+    return {"out": pack_bf16(out)}
+
+
+def oracle_sliced_swiglu(gate_up_raw: bytes, batch_b: int) -> dict[str, bytes]:
+    gu = unpack_bf16(gate_up_raw)
+    inter = 17408
+    out = [0.0] * (batch_b * inter)
+    for b_idx in range(batch_b):
+        in_base = b_idx * (2 * inter)
+        out_base = b_idx * inter
+        for i in range(inter):
+            out[out_base + i] = silu_f32(gu[in_base + i]) * gu[in_base + inter + i]
+    return {"out": pack_bf16(out)}
+
+
+def oracle_attn_sigmoid_gate(attn_out_raw: bytes, gate_raw: bytes) -> dict[str, bytes]:
+    ao = unpack_bf16(attn_out_raw)
+    gt = unpack_bf16(gate_raw)
+    return {"out": pack_bf16([a * sigmoid_f32(g) for a, g in zip(ao, gt)])}
+
+
+def compare_tensor_bytes(actual_raw: bytes, ref_raw: bytes, dtype: str) -> dict[str, Any]:
+    """Compute max_abs_err, mean_abs_err, max_bf16_ulp, and cosine similarity."""
+    if len(actual_raw) != len(ref_raw):
+        raise ValueError(f"Tensor byte length mismatch: {len(actual_raw)} vs {len(ref_raw)}")
+    if dtype == "bf16":
+        act_vals = unpack_bf16(actual_raw)
+        ref_vals = unpack_bf16(ref_raw)
+        act_bits = [w for (w,) in struct.iter_unpack("<H", actual_raw)]
+        ref_bits = [w for (w,) in struct.iter_unpack("<H", ref_raw)]
+        max_ulp = max((abs(a - b) for a, b in zip(act_bits, ref_bits)), default=0)
+    elif dtype == "fp32":
+        act_vals = unpack_f32(actual_raw)
+        ref_vals = unpack_f32(ref_raw)
+        max_ulp = 0
+    else:
+        raise ValueError(f"Unsupported dtype {dtype}")
+
+    n = len(act_vals)
+    max_abs = 0.0
+    sum_abs = 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for a, b in zip(act_vals, ref_vals):
+        diff = abs(a - b)
+        if diff > max_abs:
+            max_abs = diff
+        sum_abs += diff
+        dot += a * b
+        na += a * a
+        nb += b * b
+    cos = dot / (math.sqrt(na * nb) + 1e-30) if (na > 0 and nb > 0) else 1.0
+    return {
+        "elements": n,
+        "max_abs_err": round(max_abs, 7),
+        "mean_abs_err": round(sum_abs / max(n, 1), 8),
+        "cosine_sim": round(cos, 8),
+        "max_bf16_ulp": max_ulp,
+        "sha256_exact": actual_raw == ref_raw,
+    }

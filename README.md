@@ -132,6 +132,28 @@ theoric_qwen38.patch_sglang()  # call once before sglang.Engine(...)
 
 ---
 
+## 5. How These Kernels Were Discovered Without GPUs (`tsim_search/`)
+
+All 11 CUDA kernel families (`31` `extern "C" __global__` entrypoints in [`theoric_qwen38/csrc/qwen38_27b_kernels.cu`](./theoric_qwen38/csrc/qwen38_27b_kernels.cu)) were discovered, numerically verified (`verify_and_time` + corrupted-output negative controls), and variant-ranked on CPU using **[TSim](https://sim.theoric.com)** (`https://api.sim.theoric.com`) — achieving **`44/44` (`100.0%`) bit-exact output `SHA-256` parity** and **`Spearman ρ = 1.000` (`0.00%` variant-selection regret)** when transferred to physical NVIDIA H200 `32 ns` CUPTI timers.
+
+See [`tsim_search/README.md`](./tsim_search/README.md) for the full 4-stage methodology, white-box SASS stall attribution, and zero-GPU scripts (`Python stdlib only`, `CUDA_VISIBLE_DEVICES=""`):
+
+```bash
+# 1. Instant offline replay of the bundled TSim H200/B200 + physical H200 CUPTI discovery ledger (no API key):
+python3 tsim_search/discover_and_verify.py --replay-receipts
+
+# 2. Live zero-GPU remote CUDA compile (POST /v2/compile) + verify_and_time sweep on TSim Cloud
+#    (get an API key at https://sim.theoric.com):
+TSIM_API_KEY="tsim_..." python3 tsim_search/discover_and_verify.py --live --gpu H200,B200
+
+# 3. Karpathy-style agentic autoresearch iteration on a custom .cu candidate (keep/revert JSONL ledger):
+TSIM_API_KEY="tsim_..." python3 tsim_search/discover_and_verify.py --live \
+  --workload gated_delta_rule --candidate-cu my_gdn.cu --entry my_gdn_kernel \
+  --grid 8,48,1 --block 128,1,1 --ledger results.jsonl
+```
+
+---
+
 ## License
 
 Apache-2.0 — Copyright 2026 [Theoric Labs](https://theoric.com) (`sim.theoric.com`).
