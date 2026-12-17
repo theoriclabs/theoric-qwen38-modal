@@ -33,7 +33,7 @@ The [quickstart](../modal_quickstart.py) generates BF16 tensors from a fixed see
 | Prefill operation | 40 | Mean of the central 12 sorted times |
 | 16 attention layers | 40 | Mean of the central 12 sorted times |
 
-The cold test writes a 96 MiB buffer before recording each start event. Warm decode replays 20 calls per CUDA Graph and divides by 20. Warm prefill attempts five calls per graph. If capture fails, it times the warm eager call instead. The output records warm timings without a per-call capture flag, so host overhead may contribute to the warm comparison.
+The cold test writes a 160 MiB buffer (exceeding both H200's 50 MiB and B200's 126 MiB L2 caches) before recording each start event. Warm decode replays 20 calls per CUDA Graph and divides by 20 (including `v0.5.0` synthetic matrix-streaming decode across `B in {1, 2, 4, 8, 16}`). Warm prefill attempts five calls per graph. If capture fails, it times the warm eager call instead. The output records warm timings without a per-call capture flag, so host overhead may contribute to the warm comparison.
 
 For the 128-token convolution test on B200, the warm time ratio is 212.15 / 4.77 = 44.48×. The cold ratio is 200.21 / 22.53 = 8.89×. The full model also runs matrix projections, attention and other work. Use the [full-model timings](benchmarks.md#time-to-first-token) to evaluate prompt latency.
 

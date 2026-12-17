@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turnkey OpenAI-Compatible Modal Endpoint for `Qwen/Qwen3.8-27B` with Theoric CUDA Kernels (`v0.5.0`).
+"""Turnkey OpenAI-Compatible Modal Endpoint for `Qwen/Qwen3.8-27B` with Theoric CUDA Kernels (`v0.5.1`).
 
 Shows the zero-code 3-line Modal Image integration (`pip install` + `theoric-qwen38-precompile`
 + `THEORIC_QWEN38_PATCH=1`): `vllm serve` automatically loads the prebuilt `sm_90a`/`sm_100a`

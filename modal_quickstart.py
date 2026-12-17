@@ -1,14 +1,32 @@
 #!/usr/bin/env python3
-"""One-Click (~60s) Modal H200 / B200 Verification & Benchmark for Qwen/Qwen3.8-27B Kernels.
+"""Lightweight Modal H200 / B200 Synthetic Kernel Verification & Microbenchmark (`v0.5.1`).
 
-No 55 GB checkpoint download required. Compiles the CUDA extension ahead-of-time in the
-Modal image layer, verifies numerical parity (`torch.testing.assert_close`) of every kernel
-against live `vLLM 0.35.0` CUDA/Triton/FlashInfer kernels across B in {1, 8, 16}, and prints
-both Cold-L2 and In-CUDA-Graph GPU latencies.
+No 55.56 GB checkpoint download required. Compiles the CUDA extension ahead-of-time in the
+Modal image layer, verifies numerical parity (`torch.testing.assert_close`) BEFORE reporting
+performance, and benchmarks representative synthetic `Qwen/Qwen3.8-27B` workloads:
+
+  1. `v0.5.0` Matrix-Streaming Decode (`B in {1, 2, 4, 8, 16}`):
+     - Fused `mlp_gate_up_swiglu + mlp_down` (`34816x5120` + `5120x17408`): `l1_m1` (B=1) and
+       Persistent Zero-Fence Stream-K (`B=2..16`) + `cp.async` HMMA vs PyTorch `F.linear` + `silu_and_mul`
+     - `mlp_down` & `mlp_down + residual` (`5120x17408`): `gemv_l1_m1` / `cpasync_hmma_m16_bn32`
+     - `gdn_in_proj` (`16480x5120`): `gemv_l1_m1` / `gemv_l1_m4` / tuned `cuBLASLt`
+     - `out_proj_6144` (`5120x6144`): `gemv_l1_w4r1_m1` / `cpasync_warpk4_m16_bn8`
+     - `attn_qkv_proj` (`14336x5120`): `gemv_l1_w4r1_m1` / `gemv_l1_m4`
+  2. Non-GEMM Decode (`B in {1, 8, 16}`): RMSNorm, Causal Conv1d, GDN 4-into-1 super-kernel,
+     QK-RMSNorm + MRoPE + KV-cache, Sigmoid Gate, Sliced SwiGLU vs live `vLLM 0.35.0` ops.
+  3. 16-Layer Full-Attention Pipeline (`FA3`/`FA2` vs 2-Kernel All-Fused vs Hybrid Adaptive).
+  4. Prefill Sub-Workloads (`N in {128, 512, 2048, 4096}`) + `ptxas` zero-spill audit.
+
+Scope disclaimer:
+  This synthetic microbenchmark validates kernel correctness and per-operator speedups without
+  downloading the 55.56 GB model checkpoint. It does NOT reproduce the full 64-layer end-to-end
+  serving throughput gain (+8.07% vLLM / +6.53% SGLang at B=1 on H200); run `modal run modal_e2e_ab.py`
+  for full end-to-end serving A/B measurements.
 
 Usage:
-    modal run modal_quickstart.py              # NVIDIA H200 (sm_90a)
-    modal run modal_quickstart.py --gpu B200   # NVIDIA B200 (sm_100a)
+    modal run modal_quickstart.py                                  # NVIDIA H200 (sm_90a)
+    modal run modal_quickstart.py --gpu B200                       # NVIDIA B200 (sm_100a)
+    modal run modal_quickstart.py --gpu H200 --out-json h200.json  # Save structured JSON receipt
 """
 from __future__ import annotations
 
@@ -44,6 +62,7 @@ def _benchmark_on_active_gpu() -> dict:
     import math
     import time
     import torch
+    import torch.nn.functional as F
     import theoric_qwen38 as tq
     from theoric_qwen38 import ext as q38
     import vllm
@@ -54,11 +73,20 @@ def _benchmark_on_active_gpu() -> dict:
     ext_load_ms = (time.perf_counter() - t0) * 1000.0
 
     device = torch.device("cuda")
+    props = torch.cuda.get_device_properties(device)
     gpu_name = torch.cuda.get_device_name(device)
     cap = torch.cuda.get_device_capability(device)
+    sm_arch = f"sm_{cap[0]}{cap[1]}"
+    hbm_gb = round(props.total_memory / (1024.0**3), 1)
     print(
-        f"\nGPU: {gpu_name} (sm_{cap[0]}{cap[1]}) | vLLM {vllm.__version__} | "
-        f"PyTorch {torch.__version__} | Prebuilt .so load: {ext_load_ms:.1f} ms"
+        f"\nGPU: {gpu_name} ({sm_arch}, {props.multi_processor_count} SMs, {hbm_gb} GB HBM) | "
+        f"theoric-qwen38 {tq.__version__} | vLLM {vllm.__version__} | "
+        f"PyTorch {torch.__version__} (CUDA {torch.version.cuda}) | Prebuilt .so load: {ext_load_ms:.1f} ms"
+    )
+    print(
+        "Scope: Synthetic BF16 microbenchmarks (no 55.56 GB checkpoint download). Validates correctness "
+        "before timing across v0.5.0 matrix-streaming decode, non-GEMM decode, 16-layer full-attention, "
+        "and prefill sub-workloads. Does NOT measure full 64-layer serving throughput (use modal_e2e_ab.py)."
     )
 
     from flashinfer.norm import gemma_fused_add_rmsnorm as fi_gemma_add_rmsnorm
@@ -98,7 +126,8 @@ def _benchmark_on_active_gpu() -> dict:
         r = vllm_sig_gate_mul(ao, go)
         return r[0] if isinstance(r, tuple) else r
 
-    l2_flush = torch.empty((24 * 1024 * 1024,), dtype=torch.float32, device=device)
+    # 160 MB flush tensor cleanly exceeds both H200 (50 MB) and B200 (126 MB) L2 caches
+    l2_flush = torch.empty((40 * 1024 * 1024,), dtype=torch.float32, device=device)
     kv_unit_scale = torch.ones((1,), dtype=torch.float32, device=device)
 
     def bench_us(fn, *, cold_l2: bool, warmup: int = 15, iters: int = 100) -> float:
@@ -137,8 +166,163 @@ def _benchmark_on_active_gpu() -> dict:
         mid = len(ts) // 2
         return round(sum(ts[mid - 10 : mid + 10]) / 20.0, 3)
 
-    report = {"gpu": gpu_name, "ext_load_ms": round(ext_load_ms, 2), "batches": {}}
+    report = {
+        "schema": "theoric.qwen38.modal_quickstart.v2",
+        "environment": {
+            "gpu_name": gpu_name,
+            "sm_arch": sm_arch,
+            "sm_count": int(props.multi_processor_count),
+            "hbm_gb": hbm_gb,
+            "theoric_qwen38_version": tq.__version__,
+            "vllm_version": vllm.__version__,
+            "torch_version": torch.__version__,
+            "cuda_version": torch.version.cuda,
+            "ext_load_ms": round(ext_load_ms, 2),
+        },
+        "scope": {
+            "mode": "synthetic_kernel_microbenchmark",
+            "checkpoint_required": False,
+            "measured_components": [
+                "v0.5.0 matrix-streaming decode (mlp_gate_up_swiglu+mlp_down, mlp_down, mlp_down+residual, gdn_in_proj, out_proj_6144, attn_qkv_proj) across B in {1, 2, 4, 8, 16}",
+                "non-GEMM decode ops (RMSNorm, causal_conv1d, GDN 4-into-1 super-kernel, qk_rmsnorm_mrope_gate, qkv_mrope_kvcache, sigmoid_gate, sliced_swiglu) across B in {1, 8, 16}",
+                "16-layer full-attention pipeline (FA3/FA2 vs 2-kernel all-fused vs hybrid adaptive)",
+                "prefill non-GEMM ops across N in {128, 512, 2048, 4096} + ptxas zero-spill audit",
+            ],
+            "excluded_components": [
+                "full 64-layer model weights (55.56 GB BF16 checkpoint)",
+                "lm_head [248320, 5120] projection (omitted from quickstart to keep memory/runtime lightweight)",
+                "serving engine scheduler, tokenizer, sampling, and KV-cache manager overhead",
+            ],
+            "disclaimer": (
+                "Synthetic microbenchmarks validate numerical parity and per-operator speedups; "
+                "they do NOT reproduce the full 64-layer end-to-end serving throughput result "
+                "(+8.07% vLLM / +6.53% SGLang at B=1 on H200). Run `modal run modal_e2e_ab.py` for E2E."
+            ),
+        },
+        "gpu": gpu_name,
+        "ext_load_ms": round(ext_load_ms, 2),
+        "matrix_streaming_v050": {},
+        "batches": {},
+    }
     torch.manual_seed(2026)
+
+    # ---- Section 1: v0.5.0 Matrix-Streaming Decode (GEMV, w4r1, Skinny HMMA, Stream-K MLP) ----
+    w_gu = torch.randn((34816, 5120), dtype=torch.bfloat16, device=device) * 0.02
+    w_dn = torch.randn((5120, 17408), dtype=torch.bfloat16, device=device) * 0.02
+    w_gdn = torch.randn((16480, 5120), dtype=torch.bfloat16, device=device) * 0.02
+    w_out = torch.randn((5120, 6144), dtype=torch.bfloat16, device=device) * 0.02
+    w_qkv = torch.randn((14336, 5120), dtype=torch.bfloat16, device=device) * 0.02
+
+    # Mirror production vLLM/SGLang startup: prewarm cuBLASLt heuristic cache for non-5120-row shapes
+    _, _, ws_lt = q38._get_gemm_workspace(device)
+    for w_pw in (w_gu, w_gdn, w_qkv):
+        q38.get_ext().prewarm_cublaslt_shape(w_pw, ws_lt)
+    torch.cuda.synchronize()
+
+    def stock_mlp_call(x_in: torch.Tensor) -> torch.Tensor:
+        gu = F.linear(x_in, w_gu)
+        return F.linear(vllm_silu_call(gu), w_dn)
+
+    print("\n================ v0.5.0 Matrix-Streaming Decode (Synthetic BF16, B in {1,2,4,8,16}) ================")
+    for B in (1, 2, 4, 8, 16):
+        x_5k = torch.randn((B, 5120), dtype=torch.bfloat16, device=device) * 0.5
+        x_17k = torch.randn((B, 17408), dtype=torch.bfloat16, device=device) * 0.5
+        x_6k = torch.randn((B, 6144), dtype=torch.bfloat16, device=device) * 0.5
+        res_5k = torch.randn((B, 5120), dtype=torch.bfloat16, device=device) * 0.5
+
+        matrix_specs = [
+            (
+                "mlp_fused_block (34816x5120+5120x17408)",
+                64,
+                2 * (34816 * 5120 + 5120 * 17408 + B * (5120 + 5120)),
+                "l1_m1+gemv_l1_m1" if B == 1 else (f"streamk_G{396 if B <= 4 else 264}+hmma_s4"),
+                lambda: stock_mlp_call(x_5k),
+                lambda: q38._op_theoric_mlp(x_5k, w_gu, w_dn),
+            ),
+            (
+                "mlp_down (5120x17408)",
+                64,
+                2 * (5120 * 17408 + B * (17408 + 5120)),
+                "gemv_l1_m1" if B == 1 else "cpasync_hmma_m16_bn32_s4",
+                lambda: F.linear(x_17k, w_dn),
+                lambda: q38._op_theoric_linear(x_17k, w_dn),
+            ),
+            (
+                "mlp_down_plus_res (5120x17408)",
+                64,
+                2 * (5120 * 17408 + B * (17408 + 10240)),
+                "gemv_l1_m1" if B == 1 else "cpasync_hmma_m16_bn32_s4",
+                lambda: torch.addmm(res_5k, x_17k, w_dn.t()),
+                lambda: q38._op_theoric_linear_addend(x_17k, w_dn, res_5k),
+            ),
+            (
+                "gdn_in_proj (16480x5120)",
+                48,
+                2 * (16480 * 5120 + B * (5120 + 16480)),
+                "gemv_l1_m1" if B == 1 else ("gemv_l1_m4" if B == 2 else "tuned_cublaslt"),
+                lambda: F.linear(x_5k, w_gdn),
+                lambda: q38._op_theoric_linear(x_5k, w_gdn),
+            ),
+            (
+                "out_proj_6144 (5120x6144)",
+                64,
+                2 * (5120 * 6144 + B * (6144 + 5120)),
+                "gemv_l1_w4r1_m1" if B == 1 else ("cpasync_warpk4_m16_bn8" if B == 2 else "stock_fallback"),
+                lambda: F.linear(x_6k, w_out),
+                lambda: q38._op_theoric_linear(x_6k, w_out),
+            ),
+            (
+                "attn_qkv_proj (14336x5120)",
+                16,
+                2 * (14336 * 5120 + B * (5120 + 14336)),
+                "gemv_l1_w4r1_m1" if B == 1 else ("gemv_l1_m4" if B == 2 else ("stock_fallback" if B <= 8 else "tuned_cublaslt")),
+                lambda: F.linear(x_5k, w_qkv),
+                lambda: q38._op_theoric_linear(x_5k, w_qkv),
+            ),
+        ]
+
+        # 1. Verify numerical parity BEFORE reporting any latency numbers
+        parity_errs: dict[str, float] = {}
+        for name, _calls, _nbytes, _disp, fn_base, fn_opt in matrix_specs:
+            ref_y = fn_base()
+            opt_y = fn_opt()
+            torch.testing.assert_close(ref_y.float(), opt_y.float(), rtol=4e-2, atol=5e-2)
+            parity_errs[name] = round(float((ref_y.float() - opt_y.float()).abs().max().item()), 5)
+
+        print(f"\n--- Matrix Decode B={B:2d} (All 6/6 BF16 assert_close parity checks PASSED) ---")
+        print(
+            f"{'Matrix Workload':40s} | {'Dispatch':24s} | {'Cold-L2 (Stock -> Ours)':>28s} | "
+            f"{'BW':>8s} | {'Graph (Stock -> Ours)':>26s}"
+        )
+        print("-" * 138)
+        m_res = {}
+        for name, calls, nbytes, disp, fn_base, fn_opt in matrix_specs:
+            cb = bench_us(fn_base, cold_l2=True, warmup=10, iters=50)
+            co = bench_us(fn_opt, cold_l2=True, warmup=10, iters=50)
+            wb = bench_us(fn_base, cold_l2=False, warmup=10, iters=50)
+            wo = bench_us(fn_opt, cold_l2=False, warmup=10, iters=50)
+            gbs = round((nbytes / (co * 1e-6)) / 1e9, 1)
+            m_res[name] = {
+                "calls_per_step": calls,
+                "dispatch": disp,
+                "max_abs_err": parity_errs[name],
+                "parity_passed": True,
+                "stock_cold_us": cb,
+                "theoric_cold_us": co,
+                "cold_speedup": round(cb / co, 3),
+                "theoric_cold_gbs": gbs,
+                "stock_graph_us": wb,
+                "theoric_graph_us": wo,
+                "graph_speedup": round(wb / wo, 3),
+            }
+            print(
+                f"{name:40s} | {disp:24s} | {cb:6.2f} -> {co:6.2f} us ({cb/co:4.2f}x) | "
+                f"{gbs:6.0f}GB | {wb:6.2f} -> {wo:6.2f} us ({wb/wo:4.2f}x)"
+            )
+        report["matrix_streaming_v050"][str(B)] = m_res
+
+    del w_gu, w_dn, w_gdn, w_out, w_qkv
+    torch.cuda.empty_cache()
 
     for B in (1, 8, 16):
         x0 = torch.randn((B, 5120), dtype=torch.bfloat16, device=device)

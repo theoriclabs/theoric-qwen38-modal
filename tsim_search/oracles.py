@@ -1,21 +1,30 @@
-"""Pure-Python (stdlib-only, zero GPU / PyTorch / NumPy required) IEEE-754 FP32 & RNE-BF16
-reference oracles and deterministic input builders for all 15 Qwen/Qwen3.8-27B decode & prefill workloads:
+"""Pure-Python (stdlib-only, zero GPU / PyTorch required) IEEE-754 FP32 & RNE-BF16
+reference oracles and deterministic input builders for all 21 Qwen/Qwen3.8-27B
+matrix-streaming, decode, and prefill kernel families (`48` shipped CUDA entrypoints):
 
-  1. `rms_norm_1`                   (129x) — 2-input residual add + zero-centered (1+w) RMSNorm (D=5120)
-  2. `rms_norm_3`                   (64x)  — 3-input residual add + live residual out + (1+w) RMSNorm (D=5120)
-  3. `gated_delta_rule`             (48x)  — 16K/48V (3:1 GVA) Gated DeltaNet FP32 state recurrence (D=128)
-  4. `causal_conv1d`                (48x)  — D=10240, K=4 decode causal depthwise conv1d state update + SiLU
-  5. `rmsnorm_gated_silu`           (48x)  — 48x128 RMSNormGated x strided SiLU(Z) (decode & prefill)
-  6. `qk_rmsnorm_mrope_gate`        (16x)  — 24Q+4K (1+w) RMSNorm + partial MRoPE [11,11,10] + gate split
-  7. `sliced_swiglu`                (64x)  — [N, 34816] -> [N, 17408] slice + SiLU(gate) * up (decode & prefill)
-  8. `attn_sigmoid_gate`            (16x)  — D=6144 attn_out * sigmoid(gate) (decode & prefill)
-  9. `gdn_fused_superkernel`        (48x)  — 4-into-1 packed_ba + GDN FP32 recurrence + RMSNormGated + SiLU(Z)
- 10. `qkv_rmsnorm_mrope_kvcache`    (16x)  — 32 warps/tok fused QKV RMSNorm + MRoPE + gate + paged KV-cache write
- 11. `paged_gqa_decode`             (16x)  — 6:1 GQA (24Q/4KV, D=256) paged decode + atomic Split-KV + sigmoid gate
- 12. `causal_conv1d_prefill`        (48x)  — Varlen ragged prefill causal depthwise conv1d + race-free state + SiLU
- 13. `gdn_prefill_fused_conv_prep`  (48x)  — 2-into-1 prefill causal conv1d + SiLU + L2Norm(Q,K) + V split + gating
- 14. `gdn_prefill_post_conv_prep`   (48x)  — Prefill post-conv L2Norm(Q,K) + V split + FP32 softplus/sigmoid gating
- 15. `gdn_prefill_gating`           (48x)  — 100%-active-lane 48-head GDN prefill FP32 gating (96x fewer CTAs)
+  Matrix & Weight-Streaming Decode (v0.5.0):
+    - `linear_bf16`                  — General BF16 GEMV / Skinny GEMM + optional residual (`l1_m1`, `l1_m4`, `w4r1`, `cpasync_hmma`, `warpk4`)
+    - `mlp_gate_up_swiglu_bf16`      — Fused paired `MLP Gate + Up + SwiGLU` (`l1_m1`, `l1_m4`, `cpasync`, Persistent Zero-Fence `Stream-K`)
+
+  Non-GEMM Decode (v0.2.0 / v0.3.0):
+    - `rms_norm_0`                   — 1-input zero-centered `(1+w)` RMSNorm (`D=5120`)
+    - `rms_norm_1`                   — 2-input residual add + `(1+w)` RMSNorm (`D=5120`, out-of-place & in-place)
+    - `rms_norm_3`                   — 3-input residual add + live residual out + `(1+w)` RMSNorm (`D=5120`)
+    - `gated_delta_rule`             — `16K/48V` (`3:1` GVA) Gated DeltaNet FP32 state recurrence (`D=128`)
+    - `causal_conv1d`                — `D=10240, K=4` decode causal depthwise conv1d state update (`SD` & `DS`) + SiLU
+    - `rmsnorm_gated_silu`           — `48x128` RMSNormGated x strided `SiLU(Z)` (decode & prefill)
+    - `gdn_fused_superkernel`        — 4-into-1 `packed_ba + GDN FP32 recurrence + RMSNormGated + SiLU(Z)`
+    - `qk_rmsnorm_mrope_gate`        — `24Q+4K` `(1+w)` RMSNorm + partial MRoPE `[11,11,10]` + gate split
+    - `qkv_rmsnorm_mrope_kvcache`    — 32 warps/tok fused QKV RMSNorm + MRoPE + gate + paged KV-cache write
+    - `paged_gqa_decode`             — `6:1` GQA (`24Q/4KV, D=256`) paged decode + atomic Split-KV + sigmoid gate
+    - `sliced_swiglu`                — `[N, 34816] -> [N, 17408]` slice + `SiLU(gate) * up` (decode & prefill)
+    - `attn_sigmoid_gate`            — `D=6144` `attn_out * sigmoid(gate)` (decode & prefill)
+
+  Prefill (v0.4.0):
+    - `causal_conv1d_prefill`        — Varlen ragged prefill causal depthwise conv1d + race-free `DS`/`SD` state + SiLU
+    - `gdn_prefill_fused_conv_prep`  — 2-into-1 prefill causal conv1d + SiLU + L2Norm(Q,K) + V split + FP32 gating
+    - `gdn_prefill_post_conv_prep`   — Prefill post-conv L2Norm(Q,K) + V split + FP32 softplus/sigmoid gating
+    - `gdn_prefill_gating`           — 100%-active-lane 48-head GDN prefill FP32 gating (96x fewer CTAs)
 """
 from __future__ import annotations
 
@@ -23,6 +32,11 @@ import hashlib
 import math
 import struct
 from typing import Any
+
+try:
+    import numpy as _np  # Optional accelerator for large matrix oracles; never required
+except Exception:
+    _np = None
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -68,6 +82,21 @@ def unpack_f32(raw: bytes) -> list[float]:
     return [v for (v,) in struct.iter_unpack("<f", raw)]
 
 
+def make_qnan_bf16_bytes(num_elems: int) -> bytes:
+    """Poison output buffers with BF16 qNaN (`0x7FC0`) so untouched elements fail loudly."""
+    return struct.pack("<H", 0x7FC0) * num_elems
+
+
+def make_qnan_fp32_bytes(num_floats: int) -> bytes:
+    """Poison Stream-K partial workspaces with FP32 qNaN (`0x7FC00000`) to prove zero stale reads."""
+    return struct.pack("<I", 0x7FC00000) * num_floats
+
+
+def count_nan_bf16(raw: bytes) -> int:
+    """Return the count of NaN BF16 elements (`(bits & 0x7FFF) > 0x7F80`)."""
+    return sum(1 for (w,) in struct.iter_unpack("<H", raw) if (w & 0x7FFF) > 0x7F80)
+
+
 def det_uniform_bf16(seed: int, n: int, lo: float, hi: float) -> bytes:
     out = bytearray(2 * n)
     span = hi - lo
@@ -101,8 +130,103 @@ def sigmoid_f32(x: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Exact IEEE-754 FP32 / RNE-BF16 Reference Oracles
+# Matrix & Weight-Streaming Reference Oracles (v0.5.0)
 # ---------------------------------------------------------------------------
+
+def oracle_linear_bf16(
+    x_raw: bytes,
+    w_raw: bytes,
+    res_raw: bytes | None,
+    M: int,
+    N: int,
+    K: int,
+    has_residual: bool = False,
+) -> dict[str, bytes]:
+    """IEEE-754 FP32 reference for `Y[M, N] = X[M, K] @ W[N, K]^T (+ RES[M, N])` rounded to BF16."""
+    if _np is not None:
+        x_np = (_np.frombuffer(x_raw, dtype=_np.uint16).astype(_np.uint32) << 16).view(_np.float32).reshape(M, K)
+        w_np = (_np.frombuffer(w_raw, dtype=_np.uint16).astype(_np.uint32) << 16).view(_np.float32).reshape(N, K)
+        y_np = _np.matmul(x_np, w_np.T, dtype=_np.float32)
+        if has_residual and res_raw is not None:
+            r_np = (_np.frombuffer(res_raw, dtype=_np.uint16).astype(_np.uint32) << 16).view(_np.float32).reshape(M, N)
+            y_np = y_np + r_np
+        u32 = _np.ascontiguousarray(y_np, dtype=_np.float32).view(_np.uint32)
+        r16 = ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16).astype(_np.uint16)
+        return {"Y": r16.tobytes()}
+
+    x = unpack_bf16(x_raw)
+    w = unpack_bf16(w_raw)
+    res = unpack_bf16(res_raw) if (has_residual and res_raw is not None) else None
+    out = [0.0] * (M * N)
+    for m in range(M):
+        x_row = x[m * K : (m + 1) * K]
+        for n in range(N):
+            w_row = w[n * K : (n + 1) * K]
+            acc = math.fsum(a * b for a, b in zip(x_row, w_row))
+            if res is not None:
+                acc += res[m * N + n]
+            out[m * N + n] = acc
+    return {"Y": pack_bf16(out)}
+
+
+def oracle_mlp_gate_up_swiglu_bf16(
+    x_raw: bytes,
+    w_raw: bytes,
+    M: int,
+    N_half: int,
+    K: int,
+) -> dict[str, bytes]:
+    """IEEE-754 FP32 reference for paired `MLP Gate + Up + SwiGLU`:
+    `GU = X[M, K] @ W[2*N_half, K]^T`, `Y = SiLU(bf16(GU[:, :N_half])) * bf16(GU[:, N_half:])`.
+    """
+    if _np is not None:
+        x_np = (_np.frombuffer(x_raw, dtype=_np.uint16).astype(_np.uint32) << 16).view(_np.float32).reshape(M, K)
+        w_np = (_np.frombuffer(w_raw, dtype=_np.uint16).astype(_np.uint32) << 16).view(_np.float32).reshape(2 * N_half, K)
+        gu_np = _np.matmul(x_np, w_np.T, dtype=_np.float32)
+
+        def _bf16_round_np(arr: Any) -> Any:
+            u32 = _np.ascontiguousarray(arr, dtype=_np.float32).view(_np.uint32)
+            r16 = ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16).astype(_np.uint32)
+            return (r16 << 16).view(_np.float32)
+
+        gate = _bf16_round_np(gu_np[:, :N_half])
+        up = _bf16_round_np(gu_np[:, N_half:])
+        y_np = (gate / (1.0 + _np.exp(-gate, dtype=_np.float32))) * up
+        u32 = _np.ascontiguousarray(y_np, dtype=_np.float32).view(_np.uint32)
+        r16 = ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16).astype(_np.uint16)
+        return {"Y": r16.tobytes()}
+
+    x = unpack_bf16(x_raw)
+    w = unpack_bf16(w_raw)
+    out = [0.0] * (M * N_half)
+    for m in range(M):
+        x_row = x[m * K : (m + 1) * K]
+        for n in range(N_half):
+            wg = w[n * K : (n + 1) * K]
+            wu = w[(N_half + n) * K : (N_half + n + 1) * K]
+            g = bf16_round(math.fsum(a * b for a, b in zip(x_row, wg)))
+            u = bf16_round(math.fsum(a * b for a, b in zip(x_row, wu)))
+            out[m * N_half + n] = silu_f32(g) * u
+    return {"Y": pack_bf16(out)}
+
+
+# ---------------------------------------------------------------------------
+# Non-GEMM Decode & Prefill Reference Oracles
+# ---------------------------------------------------------------------------
+
+def oracle_rms_norm_0(in_x_raw: bytes, w_raw: bytes, batch_b: int, eps: float = 1e-6) -> dict[str, bytes]:
+    xs = unpack_bf16(in_x_raw)
+    w = unpack_bf16(w_raw)
+    d = 5120
+    out = [0.0] * (batch_b * d)
+    for b in range(batch_b):
+        base = b * d
+        row = xs[base : base + d]
+        inv_rms = 1.0 / math.sqrt(sum(x * x for x in row) / float(d) + eps)
+        for i in range(d):
+            out[base + i] = row[i] * inv_rms * (1.0 + w[i])
+    return {"out_y": pack_bf16(out)}
+
 
 def oracle_rms_norm_1(in0_raw: bytes, in1_raw: bytes, w_raw: bytes, batch_b: int) -> dict[str, bytes]:
     in0 = unpack_bf16(in0_raw)
@@ -117,6 +241,25 @@ def oracle_rms_norm_1(in0_raw: bytes, in1_raw: bytes, w_raw: bytes, batch_b: int
         for i in range(d):
             out[base + i] = xs[i] * inv_rms * (1.0 + w[i])
     return {"out": pack_bf16(out)}
+
+
+def oracle_rms_norm_1_inplace(
+    x_raw: bytes, residual_raw: bytes, w_raw: bytes, batch_b: int, eps: float = 1e-6
+) -> dict[str, bytes]:
+    x_in = unpack_bf16(x_raw)
+    r_in = unpack_bf16(residual_raw)
+    w = unpack_bf16(w_raw)
+    d = 5120
+    res_out = [0.0] * (batch_b * d)
+    x_out = [0.0] * (batch_b * d)
+    for b in range(batch_b):
+        base = b * d
+        xs = [f32_round(x_in[base + i] + r_in[base + i]) for i in range(d)]
+        inv_rms = 1.0 / math.sqrt(sum(v * v for v in xs) / float(d) + eps)
+        for i in range(d):
+            res_out[base + i] = xs[i]
+            x_out[base + i] = xs[i] * inv_rms * (1.0 + w[i])
+    return {"x_inout": pack_bf16(x_out), "residual_inout": pack_bf16(res_out)}
 
 
 def oracle_rms_norm_3(
@@ -215,7 +358,11 @@ def oracle_causal_conv1d(
     x_tok_stride: int = 16384,
     o_tok_stride: int = 16384,
     conv_slot_stride: int = 30720,
+    conv_dim_stride: int = 1,
+    conv_tap_stride: int = 10240,
+    min_valid_slot: int = 1,
 ) -> dict[str, bytes]:
+    """Decode causal depthwise conv1d + SiLU supporting both `SD` (`dim=1, tap=10240`) and `DS` (`dim=3, tap=1`)."""
     x = unpack_bf16(x_raw)
     w = unpack_bf16(w_raw)
     cs = list(unpack_bf16(conv_state_raw))
@@ -225,19 +372,20 @@ def oracle_causal_conv1d(
 
     for b_idx in range(batch_b):
         slot = slots[b_idx]
-        if slot <= 0:
+        if slot < min_valid_slot:
             continue
         s_base = slot * conv_slot_stride
         x_base = b_idx * x_tok_stride
         o_base = b_idx * o_tok_stride
         for c in range(d):
-            t0 = cs[s_base + c]
-            t1 = cs[s_base + d + c]
-            t2 = cs[s_base + 2 * d + c]
+            cb = s_base + c * conv_dim_stride
+            t0 = cs[cb]
+            t1 = cs[cb + conv_tap_stride]
+            t2 = cs[cb + 2 * conv_tap_stride]
             xn = x[x_base + c]
-            cs[s_base + c] = t1
-            cs[s_base + d + c] = t2
-            cs[s_base + 2 * d + c] = xn
+            cs[cb] = t1
+            cs[cb + conv_tap_stride] = t2
+            cs[cb + 2 * conv_tap_stride] = xn
             wb = c * 4
             acc = (
                 bf16_round(t0 * w[wb])
@@ -456,7 +604,6 @@ def oracle_paged_gqa_decode(
     for b_idx in range(batch_b):
         seq_l = seqused[b_idx]
         for kv_h in range(4):
-            # Gather K and V tokens for this KV head
             k_tokens: list[list[float]] = []
             v_tokens: list[list[float]] = []
             for t in range(seq_l):
@@ -729,7 +876,7 @@ def oracle_gdn_prefill_gating(
 
 
 def compare_tensor_bytes(actual_raw: bytes, ref_raw: bytes, dtype: str) -> dict[str, Any]:
-    """Compute max_abs_err, mean_abs_err, max_bf16_ulp, and cosine similarity."""
+    """Compute max_abs_err, mean_abs_err, max_bf16_ulp, cosine similarity, and SHA-256 exactness."""
     if len(actual_raw) != len(ref_raw):
         raise ValueError(f"Tensor byte length mismatch: {len(actual_raw)} vs {len(ref_raw)}")
     if dtype == "bf16":

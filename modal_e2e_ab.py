@@ -2,8 +2,9 @@
 """One-Click Full 64-Layer `Qwen/Qwen3.8-27B` (55.56 GB BF16) A/B Benchmark on Modal H200.
 
 Runs stock vs. `THEORIC_QWEN38_PATCH=1` back-to-back on the real 64-layer `Qwen/Qwen3.8-27B`
-checkpoint in `vLLM 0.35.0` and/or `SGLang 1.0.0`, verifying greedy token + logprob parity
-and steady-state CUDA-graph throughput / decode step latency across B in {1, 8, 16}.
+checkpoint in `vLLM 0.35.0` and/or `SGLang 1.0.0`, verifying greedy token parity
+and steady-state CUDA-graph throughput / decode step latency across B in {1, 2, 4, 8, 16}
+plus end-to-end prefill TTFT across (B, N) in {(1, 512), (1, 2048), (1, 4096), (4, 2048)}.
 
 Usage:
     modal run modal_e2e_ab.py                      # vLLM 0.35.0 + SGLang 1.0.0 in parallel
@@ -355,8 +356,8 @@ def ab_vllm() -> dict:
     stock_d = json.load(open("/tmp/stock.json"))
     ng_d = json.load(open("/tmp/theoric_nongemm.json"))
     full_d = json.load(open("/tmp/theoric.json"))
-    ng_sum = _print_summary("vLLM 0.35.0 (Non-GEMM Only v0.3.0)", stock_d, ng_d)
-    full_sum = _print_summary("vLLM 0.35.0 (Full Matrix + Non-GEMM v0.5.0)", stock_d, full_d)
+    ng_sum = _print_summary("vLLM 0.35.0 (Non-GEMM + Prefill Only, THEORIC_QWEN38_GEMM=0)", stock_d, ng_d)
+    full_sum = _print_summary("vLLM 0.35.0 (Full Matrix + Non-GEMM + Prefill v0.5.0)", stock_d, full_d)
     full_sum["non_gemm_only_baseline"] = ng_sum
     return full_sum
 
