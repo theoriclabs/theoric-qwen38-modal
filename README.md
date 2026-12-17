@@ -1,6 +1,6 @@
-# `theoric-qwen38` — Drop-In Hopper (`sm_90a`) & Blackwell (`sm_100a`) CUDA Kernels for `Qwen/Qwen3.8-27B` on Modal
+# `theoric-qwen38` (`v0.5.0`) — Drop-In Hopper (`sm_90a`) & Blackwell (`sm_100a`) CUDA Kernels for `Qwen/Qwen3.8-27B` on Modal
 
-Drop-in CUDA C++ **prefill & decode** kernels (`H200` / `H100` `sm_90a` and `B200` `sm_100a`, **`0` bytes stack frame / `0` register spills**) for **`Qwen/Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`), discovered on **[TSim](https://sim.theoric.com)** without physical GPUs in the optimization loop and verified end-to-end on physical **NVIDIA H200** & **NVIDIA B200** in both **`vLLM 0.35.0`** and **`SGLang 1.0.0`** with FULL CUDA graphs.
+Drop-in CUDA C++ **matrix-streaming GEMV / Persistent Zero-Fence Stream-K + prefill & decode** kernels (`48` `extern "C" __global__` entrypoints for `H200`/`H100` `sm_90a` and `B200` `sm_100a`, **`0` bytes stack frame / `0` register spills**) for **`Qwen/Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`), discovered on **[TSim](https://sim.theoric.com)** without physical GPUs in the optimization loop and verified end-to-end on physical **NVIDIA H200** & **NVIDIA B200** in both **`vLLM 0.35.0`** and **`SGLang 1.0.0`** with FULL CUDA graphs.
 
 ---
 
@@ -45,7 +45,8 @@ image = (
     .run_commands("theoric-qwen38-precompile --arch sm_90a,sm_100a")
     .env({
         "THEORIC_QWEN38_PATCH": "1",
-        "THEORIC_QWEN38_PREFILL": "1",     # default in v0.4.0: accelerates prefill (N up to 2^31-1) + decode
+        "THEORIC_QWEN38_PREFILL": "1",     # accelerates prefill (N up to 2^31-1) + decode
+        "THEORIC_QWEN38_GEMM": "1",        # default in v0.5.0: Stream-K fused MLP + w4r1/HMMA linear decode
         # Optional: "auto" (default: Hybrid + short-L 2-kernel) | "hybrid" | "all_fused"
         "THEORIC_QWEN38_FULL_ATTN": "auto",
     })
@@ -66,18 +67,34 @@ theoric_qwen38.patch_sglang()  # call once before sglang.Engine(...)
 
 ## 3. Physical NVIDIA H200 Results (`Qwen/Qwen3.8-27B`, 64 Layers, `55.56 GB` BF16)
 
-### End-to-End Throughput & Pure Decode Step Latency (FULL CUDA Graphs, TP=1)
+### End-to-End Throughput & Pure Decode Step Latency (`v0.5.0`, FULL CUDA Graphs, TP=1)
 
-| Framework & Batch | Stock E2E (`tok/s`) | Theoric E2E (`tok/s`) | **E2E Gain** | Stock Decode Step | Theoric Decode Step | **Saved / Step** |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`vLLM 0.35.0` (`B=1`)** | `68.87` | **`69.86`** | **`+1.44%`** *(up to `+2.29%`)* | `14.452 ms` | **`14.245 ms`** | **`-207` to `-325 µs`** |
-| **`vLLM 0.35.0` (`B=8`)** | `512.36` | **`520.18`** | **`+1.53%`** *(up to `+2.79%`)* | `15.404 ms` | **`15.179 ms`** | **`-225` to `-414 µs`** |
-| **`vLLM 0.35.0` (`B=16`)** | `955.50` | **`974.74`** | **`+2.01%`** *(up to `+2.47%`)* | `16.281 ms` | **`15.949 ms`** | **`-332` to `-396 µs`** |
-| **`SGLang 1.0.0` (`B=1`)** | `69.95` | **`71.47`** | **`+2.17%`** | `13.964 ms` | **`13.676 ms`** | **`-288 µs`** |
-| **`SGLang 1.0.0` (`B=8`)** | `505.81` | **`522.12`** | **`+3.22%`** | `15.142 ms` | **`14.673 ms`** | **`-469 µs`** |
-| **`SGLang 1.0.0` (`B=16`)** | `928.97` | **`959.85`** | **`+3.32%`** | `15.878 ms` | **`15.345 ms`** | **`-533 µs`** |
+With **`v0.5.0`** (`THEORIC_QWEN38_GEMM=1` default), we attack the **`~90%` BF16 weight-streaming matrix budget** directly via **Persistent Zero-Fence Stream-K** fused `MLP Gate+Up+SwiGLU` (`HMMA.16816` + O(1) L2 boundary fixup, zero HBM intermediate write), **`4`-Warp-Per-Row (`w4r1`) L1 GEMV** (`B ∈ {1, 2}`), and **`cp.async` HMMA** skinny GEMM (`B ∈ {4, 8, 16}`), alongside full `SGLang 1.0.0` matrix-hook coverage (`Qwen2MoeMLP`, `UnquantizedLinearMethod`, merged `[16480, 5120]` GDN `in_proj`, and `LogitsProcessor._compute_lm_head`):
 
-> **Why `-288` to `-533 µs/step` is `~27–49%` of the non-GEMM budget:** In BF16, `cuBLASLt` streaming `55.56 GB` of weights takes `~12.35 ms` (`90.4%` of the decode step) and `FlashAttn-3` takes `~0.21 ms` (`1.5%`), leaving `~1.08 ms` (`7.9%`) across all 462 non-GEMM kernel launches. Saving up to **`0.533 ms/step`** removes nearly half of all non-GEMM decode time while maintaining **`100%` (`4/4` prompts, `128/128` tokens)** exact greedy token parity in `vLLM 0.35.0`.
+| Framework & Batch | Stock E2E (`tok/s`) | Theoric `v0.5.0` E2E (`tok/s`) | **E2E Gain** | Stock Decode Step | Theoric `v0.5.0` Step | **Saved / Step** | Pure Decode (`tok/s`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`vLLM 0.35.0` (`B=1`)** | `68.91` | **`74.47`** | **`+8.07%`** | `14.458 ms` | **`13.357 ms`** | **`-1,101 µs`** | **`74.87`** |
+| **`vLLM 0.35.0` (`B=2`)** | `135.22` | **`140.66`** | **`+4.02%`** | `14.619 ms` | **`14.031 ms`** | **`-588 µs`** | **`142.54`** |
+| **`vLLM 0.35.0` (`B=4`)** | `265.65` | **`280.53`** | **`+5.60%`** | `14.884 ms` | **`14.072 ms`** | **`-812 µs`** | **`284.25`** |
+| **`vLLM 0.35.0` (`B=8`)** | `513.22` | **`539.97`** | **`+5.21%`** | `15.416 ms` | **`14.630 ms`** | **`-786 µs`** | **`546.83`** |
+| **`vLLM 0.35.0` (`B=16`)** | `965.88` | **`999.20`** | **`+3.45%`** | `16.141 ms` | **`15.582 ms`** | **`-559 µs`** | **`1,026.82`** |
+| **`SGLang 1.0.0` (`B=1`)** | `69.54` | **`74.08`** | **`+6.53%`** | `14.052 ms` | **`13.171 ms`** | **`-881 µs`** | **`75.92`** |
+| **`SGLang 1.0.0` (`B=2`)** | `134.05` | **`139.56`** | **`+4.11%`** | `14.212 ms` | **`13.639 ms`** | **`-573 µs`** | **`146.64`** |
+| **`SGLang 1.0.0` (`B=4`)** | `263.24` | **`276.64`** | **`+5.09%`** | `14.493 ms` | **`13.819 ms`** | **`-674 µs`** | **`289.46`** |
+| **`SGLang 1.0.0` (`B=8`)** | `503.06` | **`533.28`** | **`+6.01%`** | `15.236 ms` | **`14.351 ms`** | **`-885 µs`** | **`557.45`** |
+| **`SGLang 1.0.0` (`B=16`)** | `925.85` | **`966.93`** | **`+4.44%`** | `15.938 ms` | **`15.209 ms`** | **`-729 µs`** | **`1,051.98`** |
+
+> **Breaking the Amdahl Wall (`-559` to `-1,101 µs/step`):** Prior `v0.4.0` non-GEMM fusions saved `-207` to `-533 µs/step` (`+1.44%–3.32%`) because BF16 weight streaming through `cuBLASLt` accounted for `~90%` of the step. In **`v0.5.0`**, isolated Cold-L2 `32 ns` CUPTI sweeps across all `257` matrix ops/step save **`-2,020.3 µs/step` (`+15.05%`) at `B=1`** and **`-781.2` to `-968.2 µs/step` (`+5.31%–6.69%`) across `B=2..16`** (17/17 bit-exact TSim-to-H200 `SHA-256` parity; `32/32` exact greedy token ID parity after `2,048`-token prefill in both `vLLM 0.35.0` and `SGLang 1.0.0`).
+
+### Isolated Cold-L2 Matrix-Streaming CUPTI Speedups on Physical H200 (`v0.5.0`, `32 ns` CUPTI)
+
+| Decode Batch `B` | Stock Matrix Step (`ms`) | Theoric `v0.5.0` Matrix Step (`ms`) | **Matrix Saved / Step** | **Matrix Speedup** | Primary Winning Kernels (`MLP Gate+Up+SwiGLU` / `MLP Down` / `Linear`) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`B = 1`** | `15.444` | **`13.424`** | **`-2,020.3 µs`** | **`1.151×` (`+15.05%`)** | `mlp_gate_up_swiglu_l1_m1` (`3.89 TB/s`) / `gemv_l1_m1` / `gemv_l1_w4r1_m1` |
+| **`B = 2`** | `15.430` | **`14.462`** | **`-968.2 µs`** | **`1.067×` (`+6.69%`)** | `streamk_mlp_gate_up_swiglu_m16_bn32` (`G=396`) / `gemv_l1_w4r1_m4` / `gemv_l1_m4` |
+| **`B = 4`** | `15.465` | **`14.666`** | **`-798.8 µs`** | **`1.055×` (`+5.45%`)** | `streamk_mlp_gate_up_swiglu_m16_bn32` (`G=396`) / `cpasync_hmma_m16_bn32` / tuned `cuBLASLt` |
+| **`B = 8`** | `15.483` | **`14.702`** | **`-781.2 µs`** | **`1.053×` (`+5.31%`)** | `streamk_mlp_gate_up_swiglu_m16_bn32` (`G=264`) / `cpasync_hmma_m16_bn32` / tuned `cuBLASLt` |
+| **`B = 16`** | `15.686` | **`14.878`** | **`-808.0 µs`** | **`1.054×` (`+5.43%`)** | `streamk_mlp_gate_up_swiglu_m16_bn32` (`G=264`) / `cpasync_hmma_m16_bn32` / tuned `cuBLASLt` |
 
 ### End-to-End 64-Layer Prefill / TTFT Latency & Throughput on Physical H200 (`v0.4.0`, Uncached `TP=1`)
 
@@ -164,13 +181,13 @@ All prefill kernels compile with **`0` bytes stack frame, `0` bytes spill stores
 - **Activations, weights, `dt_bias [48]`, conv1d rolling state `[slots, 10240, 3]` / `[slots, 3, 10240]`:** `torch.bfloat16` I/O with IEEE-754 `float32` internal accumulation.
 - **Gated DeltaNet recurrent state `[slots, 48, 128, 128]` (`3.0 MiB/slot/layer`) & `A_log [48]`:** `torch.float32` (`mamba_ssm_dtype: "float32"`).
 - **MRoPE `cos_sin_cache` & `positions`:** Supports both `bfloat16` (`vLLM`) and `float32` (`SGLang`) `cos_sin_cache`, `int32`/`int64` 1D & 2D `[3, B]` `positions`, `1`-indexed (`vLLM` `NULL_BLOCK_ID=0`) and `0`-indexed (`SGLang` `PAD_SLOT_ID=-1`) state slots.
-- **Automatic Fallback Safety:** `v0.4.0` accelerates **both Prefill (`THEORIC_QWEN38_PREFILL=1` default, scaling up to `2^31 - 1` tokens) and Decode (`THEORIC_QWEN38_FULL_ATTN=auto`)**. Every patched op checks exact shapes, strides, and `BF16`/`FP32` dtypes and transparently falls back to stock `vLLM`/`SGLang` for `TP > 1`, speculative tree verification, or FP8-quantized epilogues (`THEORIC_QWEN38_PREFILL=0` disables prefill hooks if desired).
+- **Automatic Fallback Safety:** `v0.5.0` accelerates **Matrix-Streaming Decode (`THEORIC_QWEN38_GEMM=1` default for `B ≤ 16`), Prefill (`THEORIC_QWEN38_PREFILL=1` default, scaling up to `2^31 - 1` tokens), and Non-GEMM Decode (`THEORIC_QWEN38_FULL_ATTN=auto`)**. Every patched op checks exact shapes, strides, and `BF16`/`FP32` dtypes and transparently falls back to stock `vLLM`/`SGLang` for `TP > 1`, speculative tree verification, or FP8-quantized epilogues (`THEORIC_QWEN38_GEMM=0` or `THEORIC_QWEN38_PREFILL=0` disables either tier if desired).
 
 ---
 
 ## 5. How These Kernels Were Discovered Without GPUs (`tsim_search/`)
 
-All 15 CUDA decode & prefill kernel families (`37` `extern "C" __global__` entrypoints in [`theoric_qwen38/csrc/qwen38_27b_kernels.cu`](./theoric_qwen38/csrc/qwen38_27b_kernels.cu)) were discovered, numerically verified (`verify_and_time` + corrupted-output negative controls), and variant-ranked on CPU using **[TSim](https://sim.theoric.com)** (`https://api.sim.theoric.com`) — achieving **`44/44` (`100.0%`) bit-exact output `SHA-256` parity** and **`Spearman ρ = 1.000` (`0.00%` variant-selection regret)** when transferred to physical NVIDIA H200 `32 ns` CUPTI timers.
+All 18 CUDA matrix-streaming, decode, and prefill kernel families (`48` `extern "C" __global__` entrypoints in [`theoric_qwen38/csrc/qwen38_27b_kernels.cu`](./theoric_qwen38/csrc/qwen38_27b_kernels.cu)) were discovered, numerically verified (`verify_and_time` + corrupted-output & `qNaN`-poisoned Stream-K buffer negative controls), and variant-ranked on CPU using **[TSim](https://sim.theoric.com)** (`https://api.sim.theoric.com`) — achieving **`44/44` (`100.0%`) bit-exact non-GEMM output `SHA-256` parity**, **`17/17` bit-exact Stream-K / `w4r1` GEMV parity**, and **`Spearman ρ = 1.000` (`0.00%` variant-selection regret)** when transferred to physical NVIDIA H200 `32 ns` CUPTI timers.
 
 See [`tsim_search/README.md`](./tsim_search/README.md) for the full 4-stage methodology, white-box SASS stall attribution, and zero-GPU scripts (`Python stdlib only`, `CUDA_VISIBLE_DEVICES=""`):
 

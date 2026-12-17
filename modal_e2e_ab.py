@@ -86,9 +86,18 @@ def main():
     mode, out_path, in_path = sys.argv[1], sys.argv[2], sys.argv[3]
     inp = json.load(open(in_path, encoding="utf-8"))
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    if mode == "theoric":
+    if mode in ("theoric", "theoric_nongemm"):
+        if mode == "theoric_nongemm":
+            os.environ["THEORIC_QWEN38_GEMM"] = "0"
+        else:
+            os.environ["THEORIC_QWEN38_GEMM"] = "1"
         import theoric_qwen38
-        theoric_qwen38.patch_vllm(max_decode_tokens=64, use_fused_gdn_superkernel=True)
+        patched_map = theoric_qwen38.patch_vllm(
+            max_decode_tokens=64,
+            use_fused_gdn_superkernel=True,
+            enable_gemm=(mode == "theoric"),
+        )
+        print(f"[{mode}] Patched map: {patched_map}", flush=True)
         theoric_qwen38.reset_patch_stats()
 
     llm = LLM(
@@ -142,7 +151,7 @@ def main():
         }
 
     tp = {}
-    for B, gl, gs, trials in [(1, 256, 16, 5), (8, 256, 16, 5), (16, 128, 16, 5)]:
+    for B, gl, gs, trials in [(1, 256, 16, 5), (2, 256, 16, 5), (4, 256, 16, 5), (8, 256, 16, 5), (16, 128, 16, 5)]:
         bp = inp["bench"][:B]
         spl = SamplingParams(temperature=0.0, max_tokens=gl, ignore_eos=True)
         sps = SamplingParams(temperature=0.0, max_tokens=gs, ignore_eos=True)
@@ -165,7 +174,7 @@ def main():
             "pure_decode_tok_s": round((B * (gl - gs)) / ds, 2),
         }
     stats = {}
-    if mode == "theoric":
+    if mode in ("theoric", "theoric_nongemm"):
         import theoric_qwen38
         stats = theoric_qwen38.get_patch_stats()
     json.dump({"gens": gens, "long_gen_ids": long_gen_ids, "prefill": prefill, "tp": tp, "stats": stats}, open(out_path, "w"))
@@ -184,7 +193,10 @@ def main():
     inp = json.load(open(in_path, encoding="utf-8"))
     if mode == "theoric":
         # `.pth` hook automatically patches SGLang's spawned Scheduler GPU worker!
+        import shutil
+        shutil.rmtree("/tmp/theoric_sgl_stats", ignore_errors=True)
         os.environ["THEORIC_QWEN38_PATCH"] = "sglang"
+        os.environ["THEORIC_QWEN38_GEMM"] = "1"
         os.environ["THEORIC_STATS_DIR"] = "/tmp/theoric_sgl_stats"
     else:
         os.environ.pop("THEORIC_QWEN38_PATCH", None)
@@ -243,7 +255,7 @@ def main():
         }
 
     tp = {}
-    for B, gl, gs, trials in [(1, 256, 16, 5), (8, 256, 16, 5), (16, 128, 16, 5)]:
+    for B, gl, gs, trials in [(1, 256, 16, 5), (2, 256, 16, 5), (4, 256, 16, 5), (8, 256, 16, 5), (16, 128, 16, 5)]:
         bp = inp["bench"][:B]
         spl = {"temperature": 0.0, "max_new_tokens": gl, "ignore_eos": True}
         sps = {"temperature": 0.0, "max_new_tokens": gs, "ignore_eos": True}
@@ -311,7 +323,13 @@ def _print_summary(label: str, stock: dict, theoric: dict) -> dict:
         s, t = stock["tp"][b_key], theoric["tp"][b_key]
         gain = (t["e2e_tok_s"] / s["e2e_tok_s"] - 1.0) * 100.0
         saved_us = (s["decode_step_ms"] - t["decode_step_ms"]) * 1000.0
-        rows[b_key] = {**t, "stock_e2e_tok_s": s["e2e_tok_s"], "e2e_gain_pct": round(gain, 2), "saved_us": round(saved_us, 1)}
+        rows[b_key] = {
+            **t,
+            "stock_e2e_tok_s": s["e2e_tok_s"],
+            "stock_decode_step_ms": s["decode_step_ms"],
+            "e2e_gain_pct": round(gain, 2),
+            "saved_us": round(saved_us, 1),
+        }
         print(
             f"B={b_key:>3s} | {s['e2e_tok_s']:8.2f} t/s | {t['e2e_tok_s']:8.2f} t/s | "
             f"{gain:+8.2f}% | {s['decode_step_ms']:6.3f} -> {t['decode_step_ms']:6.3f} ms ({-saved_us:+.0f} us)"
@@ -331,9 +349,16 @@ def ab_vllm() -> dict:
     hf_vol.reload()
     Path("/tmp/worker.py").write_text(VLLM_WORKER, encoding="utf-8")
     Path("/tmp/in.json").write_text(json.dumps({"prompts": TEST_PROMPTS, "bench": BENCH_PROMPTS}), encoding="utf-8")
-    for m in ("stock", "theoric"):
+    for m in ("stock", "theoric_nongemm", "theoric"):
+        print(f"\n>>> Running vLLM 0.35.0 E2E mode: {m} <<<", flush=True)
         subprocess.run([sys.executable, "/tmp/worker.py", m, f"/tmp/{m}.json", "/tmp/in.json"], check=True)
-    return _print_summary("vLLM 0.35.0", json.load(open("/tmp/stock.json")), json.load(open("/tmp/theoric.json")))
+    stock_d = json.load(open("/tmp/stock.json"))
+    ng_d = json.load(open("/tmp/theoric_nongemm.json"))
+    full_d = json.load(open("/tmp/theoric.json"))
+    ng_sum = _print_summary("vLLM 0.35.0 (Non-GEMM Only v0.3.0)", stock_d, ng_d)
+    full_sum = _print_summary("vLLM 0.35.0 (Full Matrix + Non-GEMM v0.5.0)", stock_d, full_d)
+    full_sum["non_gemm_only_baseline"] = ng_sum
+    return full_sum
 
 
 @app.function(image=sglang_image, gpu="H200", volumes={"/hf-cache": hf_vol}, timeout=3600)
@@ -348,9 +373,10 @@ def ab_sglang() -> dict:
 
 
 @app.local_entrypoint()
-def main(framework: str = "both", out_json: str = ""):
-    print("Ensuring Qwen/Qwen3.8-27B (55.56 GB BF16) is cached in Modal Volume...")
-    prefetch_weights.remote()
+def main(framework: str = "both", out_json: str = "", skip_prefetch: bool = False):
+    if not skip_prefetch:
+        print("Ensuring Qwen/Qwen3.8-27B (55.56 GB BF16) is cached in Modal Volume...")
+        prefetch_weights.remote()
     fw = framework.strip().lower()
     if fw == "both":
         c1, c2 = ab_vllm.spawn(), ab_sglang.spawn()

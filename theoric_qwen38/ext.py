@@ -150,10 +150,40 @@ _PATCH_STATS: dict[str, int] = {
     "paged_gqa_decode_gated": 0,
     "attn_sigmoid_gate": 0,
     "sliced_swiglu": 0,
+    "fused_mlp": 0,
+    "theoric_linear": 0,
+    "gdn_merged_in_proj": 0,
 }
 _PATCH_TOTAL_CALLS = 0
 _LAST_PATCHED_MAP: dict[str, bool] = {}
 _SKIP_VLLM_KV_CACHE_UPDATE = False
+
+# Exact Qwen/Qwen3.8-27B language-model linear projection shapes (excludes vision encoder)
+_QWEN38_LINEAR_SHAPES: frozenset[tuple[int, int]] = frozenset({
+    (34816, 5120),
+    (5120, 17408),
+    (16480, 5120),
+    (16384, 5120),
+    (5120, 6144),
+    (14336, 5120),
+    (248320, 5120),
+})
+
+# Pointer-stable per-device workspace for Split-K skinny GEMM + cuBLASLt (CUDA-Graph safe)
+_GEMM_WORKSPACES: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_gemm_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cur = _GEMM_WORKSPACES.get(dev_idx)
+    if cur is not None:
+        return cur
+    # Supports both 4-split [4, 32, 16480] and Stream-K [2 * 528, 32, 64] partial accumulators (8.25 MiB)
+    ws_part = torch.empty((2 * 528 * 32 * 64,), dtype=torch.float32, device=device)
+    ws_sem = torch.zeros((248320 // 4,), dtype=torch.int32, device=device)
+    ws_lt = torch.empty((32 * 1024 * 1024,), dtype=torch.uint8, device=device)
+    _GEMM_WORKSPACES[dev_idx] = (ws_part, ws_sem, ws_lt)
+    return ws_part, ws_sem, ws_lt
 
 # Pointer-stable per-device workspace for self-resetting atomic Split-KV GQA decode
 _GQA_SPLITK_WORKSPACES: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]] = {}
@@ -265,9 +295,14 @@ def reset_patch_stats() -> None:
 
 _CPP_BINDINGS = r"""
 #include <torch/extension.h>
+#include <ATen/ATen.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
+#include <cublasLt.h>
+#include <mutex>
 #include <stdint.h>
+#include <unordered_map>
+#include <unordered_set>
 
 extern "C" {
 void qwen38_rmsnorm1_b640_v8(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, uint32_t, float);
@@ -311,6 +346,19 @@ void qwen38_causal_conv1d_prefill_silu(const __nv_bfloat16*, const __nv_bfloat16
 void qwen38_gdn_prefill_fused_conv_prep(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const void*, const void*, const void*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const void*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, int32_t, int32_t);
 void qwen38_gdn_prefill_post_conv_prep(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const void*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, float*, float*, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
 void qwen38_gdn_prefill_gating(const float*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, float*, float*, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, float, float);
+
+// Decode Matrix-Streaming GEMV, cp.async+ldmatrix+HMMA Skinny-GEMM, and Fused MLP Gate+Up+SwiGLU
+void qwen38_gemv_l1_m1_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, float*, uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+void qwen38_gemv_l1_m4_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, float*, uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+void qwen38_mlp_gate_up_swiglu_l1_m1_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t);
+void qwen38_mlp_gate_up_swiglu_l1_m4_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t);
+void qwen38_mlp_gate_up_swiglu_cpasync_m16_bn16_b64(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t);
+void qwen38_cpasync_hmma_m16_bn32_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, float*, uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+void qwen38_cpasync_warpk4_m16_bn8_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t, uint32_t);
+void qwen38_gemv_l1_w4r1_m1_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t, uint32_t);
+void qwen38_gemv_l1_w4r1_m4_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t, uint32_t);
+void qwen38_streamk_mlp_gate_up_swiglu_m16_bn32_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, float*, uint32_t, uint32_t, uint32_t);
+void qwen38_streamk_mlp_swiglu_fixup_bf16(const float*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t, uint32_t);
 }
 
 static inline const __nv_bfloat16* bf16_ptr(const torch::Tensor& t) {
@@ -1000,6 +1048,496 @@ void launch_gdn_prefill_gating(
     );
 }
 
+// ----------------------------------------------------------------------------
+// Silicon-Calibrated Decode Matrix Dispatcher + C++ cuBLASLt Auto-Tuned Cache
+// ----------------------------------------------------------------------------
+
+namespace {
+
+static std::mutex g_lt_mu;
+static cublasLtHandle_t g_lt_handles[16] = {nullptr};
+static std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> g_lt_algo_cache;
+static std::unordered_set<uint64_t> g_lt_prewarmed_shapes;
+
+static inline cublasLtHandle_t get_lt_handle(int dev_idx) {
+    const int d = (dev_idx >= 0 && dev_idx < 16) ? dev_idx : 0;
+    if (!g_lt_handles[d]) {
+        cublasLtCreate(&g_lt_handles[d]);
+    }
+    return g_lt_handles[d];
+}
+
+static inline uint32_t bucket_m32(uint32_t M) {
+    if (M <= 1u) return 1u;
+    if (M <= 2u) return 2u;
+    if (M <= 4u) return 4u;
+    if (M <= 8u) return 8u;
+    if (M <= 16u) return 16u;
+    if (M <= 24u) return 24u;
+    return 32u;
+}
+
+static inline uint64_t make_lt_key(int dev_idx, uint32_t mb, uint32_t N, uint32_t K) {
+    return (static_cast<uint64_t>(dev_idx & 0xF) << 60)
+         | (static_cast<uint64_t>(mb & 0xFFu) << 52)
+         | (static_cast<uint64_t>(N & 0xFFFFFFu) << 28)
+         | static_cast<uint64_t>(K & 0xFFFFFFFu);
+}
+
+static inline uint64_t make_shape_key(int dev_idx, uint32_t N, uint32_t K) {
+    return (static_cast<uint64_t>(dev_idx & 0xF) << 56)
+         | (static_cast<uint64_t>(N) << 28)
+         | static_cast<uint64_t>(K);
+}
+
+static inline int default_heuristic_pick(uint32_t M, uint32_t N, int valid_cnt) {
+    int want = 0;
+    if (N >= 100000u) {
+        want = (M == 8u || M >= 24u) ? 5 : ((M == 16u) ? 3 : 4);
+    } else if (N == 34816u && M >= 16u) {
+        want = (M <= 16u) ? 2 : 1;
+    } else if (N == 16480u) {
+        want = (M <= 4u) ? 1 : 2;
+    } else if (N == 14336u && M == 16u) {
+        want = 1;
+    }
+    return (want < valid_cnt) ? want : 0;
+}
+
+static void tune_one_lt_bucket_eager(
+    int dev_idx,
+    uint32_t mb,
+    uint32_t N,
+    uint32_t K,
+    const __nv_bfloat16* pw,
+    const __nv_bfloat16* px,
+    __nv_bfloat16* py,
+    void* lt_ws,
+    size_t lt_ws_bytes,
+    cudaStream_t stream
+) {
+    const uint64_t key = make_lt_key(dev_idx, mb, N, K);
+    {
+        std::lock_guard<std::mutex> lk(g_lt_mu);
+        if (g_lt_algo_cache.find(key) != g_lt_algo_cache.end()) return;
+    }
+
+    cublasLtHandle_t lt = get_lt_handle(dev_idx);
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+
+    cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_16BF, K, N, K);
+    cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_16BF, K, mb, K);
+    cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_16BF, N, mb, N);
+
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes)
+    );
+    uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_MASK;
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask)
+    );
+
+    cublasLtMatmulHeuristicResult_t heur[12];
+    int ret_cnt = 0;
+    cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 10, heur, &ret_cnt);
+
+    const float alpha = 1.0f, beta = 0.0f;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+
+    float best_ms = 1e30f;
+    int best_i = -1;
+    for (int i = 0; i < ret_cnt; ++i) {
+        if (heur[i].state != CUBLAS_STATUS_SUCCESS) continue;
+        cublasStatus_t st = cublasLtMatmul(
+            lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
+            &heur[i].algo, lt_ws, lt_ws_bytes, stream
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) continue;
+        cudaEventRecord(ev0, stream);
+        for (int r = 0; r < 3; ++r) {
+            cublasLtMatmul(
+                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
+                &heur[i].algo, lt_ws, lt_ws_bytes, stream
+            );
+        }
+        cudaEventRecord(ev1, stream);
+        cudaEventSynchronize(ev1);
+        float ms = 1e30f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        if (best_i < 0 || ms < best_ms) {
+            best_ms = ms;
+            best_i = i;
+        }
+    }
+
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cublasLtMatmulPreferenceDestroy(pref);
+    cublasLtMatrixLayoutDestroy(aDesc);
+    cublasLtMatrixLayoutDestroy(bDesc);
+    cublasLtMatrixLayoutDestroy(cDesc);
+    cublasLtMatmulDescDestroy(opDesc);
+
+    if (best_i >= 0) {
+        std::lock_guard<std::mutex> lk(g_lt_mu);
+        g_lt_algo_cache[key] = heur[best_i].algo;
+    }
+}
+
+static void maybe_prewarm_lt_shape_eager(
+    const torch::Tensor& w,
+    torch::Tensor& lt_ws,
+    const torch::Tensor* x_opt,
+    torch::Tensor* y_opt,
+    cudaStream_t stream
+) {
+    const int dev_idx = w.get_device();
+    const uint32_t N = static_cast<uint32_t>(w.size(0));
+    const uint32_t K = static_cast<uint32_t>(w.size(1));
+    const uint64_t skey = make_shape_key(dev_idx, N, K);
+    {
+        std::lock_guard<std::mutex> lk(g_lt_mu);
+        if (g_lt_prewarmed_shapes.find(skey) != g_lt_prewarmed_shapes.end()) return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_lt_mu);
+        if (g_lt_prewarmed_shapes.find(skey) != g_lt_prewarmed_shapes.end()) return;
+        g_lt_prewarmed_shapes.insert(skey);
+    }
+
+    torch::Tensor x_buf, y_buf;
+    const __nv_bfloat16* px = nullptr;
+    __nv_bfloat16* py = nullptr;
+    if (x_opt && y_opt && x_opt->size(0) >= 32 && y_opt->size(0) >= 32) {
+        px = bf16_ptr(*x_opt);
+        py = bf16_mut_ptr(*y_opt);
+    } else {
+        x_buf = at::zeros({32, static_cast<int64_t>(K)}, w.options());
+        y_buf = at::empty({32, static_cast<int64_t>(N)}, w.options());
+        px = bf16_ptr(x_buf);
+        py = bf16_mut_ptr(y_buf);
+    }
+
+    const uint32_t buckets[7] = {1u, 2u, 4u, 8u, 16u, 24u, 32u};
+    for (int i = 0; i < 7; ++i) {
+        tune_one_lt_bucket_eager(
+            dev_idx, buckets[i], N, K, bf16_ptr(w), px, py,
+            lt_ws.data_ptr(), static_cast<size_t>(lt_ws.numel()), stream
+        );
+    }
+}
+
+static bool run_tuned_cublaslt_bf16(
+    const __nv_bfloat16* px,
+    const __nv_bfloat16* pw,
+    __nv_bfloat16* py,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    void* lt_ws,
+    size_t lt_ws_bytes,
+    cudaStream_t stream,
+    int dev_idx
+) {
+    cublasLtHandle_t lt = get_lt_handle(dev_idx);
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+    cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_16BF, K, N, K);
+    cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_16BF, K, M, K);
+    cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_16BF, N, M, N);
+
+    const uint32_t mb = bucket_m32(M);
+    const uint64_t key = make_lt_key(dev_idx, mb, N, K);
+    cublasLtMatmulAlgo_t algo;
+    bool have_algo = false;
+    {
+        std::lock_guard<std::mutex> lk(g_lt_mu);
+        auto it = g_lt_algo_cache.find(key);
+        if (it != g_lt_algo_cache.end()) {
+            algo = it->second;
+            have_algo = true;
+        }
+    }
+
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
+    if (have_algo) {
+        st = cublasLtMatmul(
+            lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
+            &algo, lt_ws, lt_ws_bytes, stream
+        );
+    }
+
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes)
+        );
+        uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_MASK;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask)
+        );
+        cublasLtMatmulHeuristicResult_t heur[10];
+        int ret_cnt = 0;
+        cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 8, heur, &ret_cnt);
+        cublasLtMatmulPreferenceDestroy(pref);
+
+        cublasLtMatmulAlgo_t valid_algos[10];
+        int valid_cnt = 0;
+        for (int i = 0; i < ret_cnt; ++i) {
+            if (heur[i].state == CUBLAS_STATUS_SUCCESS) {
+                valid_algos[valid_cnt++] = heur[i].algo;
+            }
+        }
+        if (valid_cnt > 0) {
+            int pick = default_heuristic_pick(M, N, valid_cnt);
+            st = cublasLtMatmul(
+                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
+                &valid_algos[pick], lt_ws, lt_ws_bytes, stream
+            );
+            if (st != CUBLAS_STATUS_SUCCESS && pick != 0) {
+                st = cublasLtMatmul(
+                    lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
+                    &valid_algos[0], lt_ws, lt_ws_bytes, stream
+                );
+            }
+        }
+    }
+
+    cublasLtMatrixLayoutDestroy(aDesc);
+    cublasLtMatrixLayoutDestroy(bDesc);
+    cublasLtMatrixLayoutDestroy(cDesc);
+    cublasLtMatmulDescDestroy(opDesc);
+    return (st == CUBLAS_STATUS_SUCCESS);
+}
+
+static inline void dispatch_linear_decode_raw(
+    const torch::Tensor& x,
+    const torch::Tensor& w,
+    const torch::Tensor* res_opt,
+    torch::Tensor& y,
+    torch::Tensor& ws_part,
+    torch::Tensor& ws_sem,
+    torch::Tensor& ws_lt,
+    cudaStream_t stream
+) {
+    const uint32_t M = static_cast<uint32_t>(x.size(0));
+    const uint32_t N = static_cast<uint32_t>(w.size(0));
+    const uint32_t K = static_cast<uint32_t>(w.size(1));
+    const __nv_bfloat16* px = bf16_ptr(x);
+    const __nv_bfloat16* pw = bf16_ptr(w);
+    const __nv_bfloat16* pres = (res_opt != nullptr) ? bf16_ptr(*res_opt) : nullptr;
+    __nv_bfloat16* py = bf16_mut_ptr(y);
+    float* ppart = ws_part.data_ptr<float>();
+    uint32_t* psem = reinterpret_cast<uint32_t*>(ws_sem.data_ptr<int32_t>());
+    uint32_t hr = (res_opt != nullptr) ? 1u : 0u;
+
+    if (M == 1u && N <= 34816u && (N & 3u) == 0u && (K & 1023u) == 0u) {
+        if ((N == 5120u && K == 6144u) || (N == 14336u && K == 5120u)) {
+            void* kargs[] = {&px, &pw, &pres, &py, (void*)&M, (void*)&N, (void*)&K, &hr};
+            cudaLaunchKernel((const void*)qwen38_gemv_l1_w4r1_m1_b128, dim3(N, 1, 1), dim3(128, 1, 1), kargs, 0, stream);
+            return;
+        }
+        uint32_t ns = 1u;
+        void* kargs[] = {&px, &pw, &pres, &py, &ppart, &psem, (void*)&M, (void*)&N, (void*)&K, &ns, &hr};
+        cudaLaunchKernel((const void*)qwen38_gemv_l1_m1_b128, dim3(N >> 2, 1, 1), dim3(128, 1, 1), kargs, 0, stream);
+        return;
+    }
+
+    if (M == 2u) {
+        if (N == 5120u && K == 17408u) {
+            uint32_t ns = 4u;
+            void* kargs[] = {&px, &pw, &pres, &py, &ppart, &psem, (void*)&M, (void*)&N, (void*)&K, &ns, &hr};
+            cudaLaunchKernel((const void*)qwen38_cpasync_hmma_m16_bn32_b128, dim3(N >> 5, 4, 1), dim3(128, 1, 1), kargs, 0, stream);
+            return;
+        }
+        if (N == 5120u && K == 6144u) {
+            void* kargs[] = {&px, &pw, &pres, &py, (void*)&M, (void*)&N, (void*)&K, &hr};
+            cudaLaunchKernel((const void*)qwen38_cpasync_warpk4_m16_bn8_b128, dim3(N >> 3, 1, 1), dim3(128, 1, 1), kargs, 0, stream);
+            return;
+        }
+        if (N <= 16480u && (N & 3u) == 0u && K == 5120u) {
+            uint32_t ns = 1u;
+            void* kargs[] = {&px, &pw, &pres, &py, &ppart, &psem, (void*)&M, (void*)&N, (void*)&K, &ns, &hr};
+            cudaLaunchKernel((const void*)qwen38_gemv_l1_m4_b128, dim3(N >> 2, 1, 1), dim3(128, 1, 1), kargs, 0, stream);
+            return;
+        }
+    }
+
+    if (M >= 3u && M <= 16u) {
+        if (N == 5120u && K == 17408u) {
+            uint32_t ns = 4u;
+            void* kargs[] = {&px, &pw, &pres, &py, &ppart, &psem, (void*)&M, (void*)&N, (void*)&K, &ns, &hr};
+            cudaLaunchKernel((const void*)qwen38_cpasync_hmma_m16_bn32_b128, dim3(N >> 5, 4, 1), dim3(128, 1, 1), kargs, 0, stream);
+            return;
+        }
+        if (N == 5120u && K == 6144u) {
+            if (res_opt != nullptr) {
+                at::addmm_out(y, *res_opt, x, w.t());
+            } else {
+                at::matmul_out(y, x, w.t());
+            }
+            return;
+        }
+        if (N == 14336u && K == 5120u && M <= 8u) {
+            if (res_opt != nullptr) {
+                at::addmm_out(y, *res_opt, x, w.t());
+            } else {
+                at::matmul_out(y, x, w.t());
+            }
+            return;
+        }
+    }
+
+    if (M >= 17u && (N == 5120u || N == 14336u)) {
+        if (res_opt != nullptr) {
+            at::addmm_out(y, *res_opt, x, w.t());
+        } else {
+            at::matmul_out(y, x, w.t());
+        }
+        return;
+    }
+
+    if (res_opt != nullptr) {
+        at::addmm_out(y, *res_opt, x, w.t());
+        return;
+    }
+
+    if (!run_tuned_cublaslt_bf16(
+            px, pw, py, M, N, K, ws_lt.data_ptr(), static_cast<size_t>(ws_lt.numel()), stream, x.get_device())) {
+        at::matmul_out(y, x, w.t());
+    }
+}
+
+}  // namespace
+
+void prewarm_cublaslt_shape(torch::Tensor w, torch::Tensor ws_lt) {
+    if (!w.is_cuda() || w.dim() != 2) return;
+    if (w.size(0) == 5120) return;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    maybe_prewarm_lt_shape_eager(w, ws_lt, nullptr, nullptr, stream);
+}
+
+void launch_theoric_linear(
+    torch::Tensor x,
+    torch::Tensor w,
+    torch::Tensor y,
+    torch::Tensor ws_part,
+    torch::Tensor ws_sem,
+    torch::Tensor ws_lt
+) {
+    const int64_t M = x.size(0);
+    if (M <= 0) return;
+    if (M > 32) {
+        at::matmul_out(y, x, w.t());
+        return;
+    }
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    if (w.size(0) != 5120) {
+        maybe_prewarm_lt_shape_eager(w, ws_lt, &x, &y, stream);
+    }
+    dispatch_linear_decode_raw(x, w, nullptr, y, ws_part, ws_sem, ws_lt, stream);
+}
+
+void launch_theoric_linear_residual(
+    torch::Tensor x,
+    torch::Tensor w,
+    torch::Tensor residual,
+    torch::Tensor y,
+    torch::Tensor ws_part,
+    torch::Tensor ws_sem,
+    torch::Tensor ws_lt
+) {
+    const int64_t M = x.size(0);
+    if (M <= 0) return;
+    if (M > 32) {
+        at::addmm_out(y, residual, x, w.t());
+        return;
+    }
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    dispatch_linear_decode_raw(x, w, &residual, y, ws_part, ws_sem, ws_lt, stream);
+}
+
+void launch_theoric_mlp(
+    torch::Tensor x,
+    torch::Tensor w_gu,
+    torch::Tensor w_down,
+    torch::Tensor out,
+    torch::Tensor ws_part,
+    torch::Tensor ws_sem,
+    torch::Tensor ws_lt
+) {
+    const int64_t M64 = x.size(0);
+    if (M64 <= 0) return;
+    if (M64 > 32) {
+        auto gu = at::empty({M64, 34816}, x.options());
+        at::matmul_out(gu, x, w_gu.t());
+        auto inter = at::empty({M64, 17408}, x.options());
+        launch_sliced_swiglu(gu, inter);
+        at::matmul_out(out, inter, w_down.t());
+        return;
+    }
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    if (M64 > 16) {
+        maybe_prewarm_lt_shape_eager(w_gu, ws_lt, &x, nullptr, stream);
+    }
+
+    const uint32_t M = static_cast<uint32_t>(M64);
+    const uint32_t N_half = 17408u;
+    const uint32_t K_gu = 5120u;
+    auto inter = at::empty({M64, 17408}, x.options());
+    const __nv_bfloat16* px = bf16_ptr(x);
+    const __nv_bfloat16* pw_gu = bf16_ptr(w_gu);
+    __nv_bfloat16* pinter = bf16_mut_ptr(inter);
+    float* psk = ws_part.data_ptr<float>();
+
+    if (M == 1u) {
+        void* kargs[] = {&px, &pw_gu, &pinter, (void*)&M, (void*)&N_half, (void*)&K_gu};
+        cudaLaunchKernel((const void*)qwen38_mlp_gate_up_swiglu_l1_m1_b128, dim3(17408u >> 2, 1, 1), dim3(128, 1, 1), kargs, 0, stream);
+    } else if (M <= 16u) {
+        const uint32_t num_ctas = (M <= 4u) ? 396u : 264u;
+        const uint32_t num_k_tiles = K_gu >> 6;
+        void* kargs_main[] = {&px, &pw_gu, &pinter, &psk, (void*)&M, (void*)&N_half, (void*)&K_gu};
+        cudaLaunchKernel(
+            (const void*)qwen38_streamk_mlp_gate_up_swiglu_m16_bn32_b128,
+            dim3(num_ctas, 1, 1), dim3(128, 1, 1), kargs_main, 0, stream
+        );
+        void* kargs_fix[] = {&psk, &pinter, (void*)&M, (void*)&N_half, (void*)&num_k_tiles, (void*)&num_ctas};
+        cudaLaunchKernel(
+            (const void*)qwen38_streamk_mlp_swiglu_fixup_bf16,
+            dim3(N_half >> 5, 1, 1), dim3(128, 1, 1), kargs_fix, 0, stream
+        );
+    } else {
+        auto gu = at::empty({M64, 34816}, x.options());
+        if (!run_tuned_cublaslt_bf16(
+                px, pw_gu, bf16_mut_ptr(gu), M, 34816u, 5120u,
+                ws_lt.data_ptr(), static_cast<size_t>(ws_lt.numel()), stream, x.get_device())) {
+            at::matmul_out(gu, x, w_gu.t());
+        }
+        launch_sliced_swiglu(gu, inter);
+    }
+
+    dispatch_linear_decode_raw(inter, w_down, nullptr, out, ws_part, ws_sem, ws_lt, stream);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_rmsnorm0", &launch_rmsnorm0);
     m.def("launch_rmsnorm1_inplace", &launch_rmsnorm1_inplace);
@@ -1023,6 +1561,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_gdn_prefill_fused_conv_prep", &launch_gdn_prefill_fused_conv_prep);
     m.def("launch_gdn_prefill_post_conv_prep", &launch_gdn_prefill_post_conv_prep);
     m.def("launch_gdn_prefill_gating", &launch_gdn_prefill_gating);
+    m.def("prewarm_cublaslt_shape", &prewarm_cublaslt_shape);
+    m.def("launch_theoric_linear", &launch_theoric_linear);
+    m.def("launch_theoric_linear_residual", &launch_theoric_linear_residual);
+    m.def("launch_theoric_mlp", &launch_theoric_mlp);
 }
 """
 
@@ -1102,11 +1644,11 @@ def _prepare_cuda_build_paths(cuda_home: Optional[str]) -> tuple[list[str], list
 def _normalize_arch(arch: str) -> tuple[str, str]:
     a = arch.strip().lower().replace("-", "_")
     if a in ("sm_90a", "sm90a", "sm_90", "sm90", "9.0a", "9.0", "h200", "h100"):
-        return "-arch=sm_90a", "theoric_qwen38_27b_v4_sm90"
+        return "-arch=sm_90a", "theoric_qwen38_27b_v7_sm90"
     if a in ("sm_100a", "sm100a", "sm_100", "sm100", "10.0a", "10.0", "b200", "gb200"):
-        return "-arch=sm_100a", "theoric_qwen38_27b_v4_sm100"
+        return "-arch=sm_100a", "theoric_qwen38_27b_v7_sm100"
     clean = a.replace("sm_", "").replace("sm", "")
-    return f"-arch=sm_{clean}", f"theoric_qwen38_27b_v4_sm{clean}"
+    return f"-arch=sm_{clean}", f"theoric_qwen38_27b_v7_sm{clean}"
 
 
 def _load_prebuilt_so(mod_name: str, so_path: Path):
@@ -1204,7 +1746,7 @@ def compile_for_arch(arch: str = "sm_90a", out_dir: Optional[str | Path] = None)
             cxx_bin, cpp_obj, cu_obj, "-shared",
             *torch_ldflags,
             "-lc10", "-lc10_cuda", "-ltorch_cpu", "-ltorch_cuda", "-ltorch", "-ltorch_python",
-            *cuda_ldflags, "-lcudart",
+            *cuda_ldflags, "-lcublasLt", "-lcublas", "-lcudart",
             "-o", tmp_so,
         ]
         res_link = subprocess.run(link_cmd, capture_output=True, text=True)
@@ -1256,7 +1798,7 @@ def get_ext():
             cpp_sources=[_CPP_BINDINGS],
             cuda_sources=[_CU_PATH.read_text(encoding="utf-8")],
             extra_include_paths=inc_paths,
-            extra_ldflags=ldflags,
+            extra_ldflags=[*ldflags, "-lcublasLt", "-lcublas"],
             extra_cuda_cflags=["-O3", "--ftz=true", "--prec-div=true", "--prec-sqrt=false", arch_flag],
             with_cuda=True,
             verbose=False,
@@ -1319,6 +1861,64 @@ def _op_sliced_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
 @_op_sliced_swiglu.register_fake
 def _(gate_up: torch.Tensor) -> torch.Tensor:
     return torch.empty((*gate_up.shape[:-1], 17408), dtype=torch.bfloat16, device=gate_up.device)
+
+
+@torch.library.custom_op("theoric_qwen38::theoric_linear", mutates_args=())
+def _op_theoric_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    _record_stat("theoric_linear")
+    out = torch.empty((x.size(0), weight.size(0)), dtype=torch.bfloat16, device=x.device)
+    if x.size(0) > 0:
+        ws_part, ws_sem, ws_lt = _get_gemm_workspace(x.device)
+        get_ext().launch_theoric_linear(x, weight, out, ws_part, ws_sem, ws_lt)
+    return out
+
+
+@_op_theoric_linear.register_fake
+def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return torch.empty((x.size(0), weight.size(0)), dtype=torch.bfloat16, device=x.device)
+
+
+@torch.library.custom_op("theoric_qwen38::theoric_linear_addend", mutates_args=())
+def _op_theoric_linear_addend(x: torch.Tensor, weight: torch.Tensor, addend: torch.Tensor) -> torch.Tensor:
+    _record_stat("theoric_linear")
+    out = torch.empty((x.size(0), weight.size(0)), dtype=torch.bfloat16, device=x.device)
+    if x.size(0) > 0:
+        ws_part, ws_sem, ws_lt = _get_gemm_workspace(x.device)
+        get_ext().launch_theoric_linear_residual(x, weight, addend, out, ws_part, ws_sem, ws_lt)
+    return out
+
+
+@_op_theoric_linear_addend.register_fake
+def _(x: torch.Tensor, weight: torch.Tensor, addend: torch.Tensor) -> torch.Tensor:
+    return torch.empty((x.size(0), weight.size(0)), dtype=torch.bfloat16, device=x.device)
+
+
+@torch.library.custom_op("theoric_qwen38::theoric_linear_into", mutates_args=("out",))
+def _op_theoric_linear_into(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
+    _record_stat("theoric_linear")
+    if x.size(0) > 0:
+        ws_part, ws_sem, ws_lt = _get_gemm_workspace(x.device)
+        get_ext().launch_theoric_linear(x, weight, out, ws_part, ws_sem, ws_lt)
+
+
+@_op_theoric_linear_into.register_fake
+def _(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
+    return None
+
+
+@torch.library.custom_op("theoric_qwen38::theoric_mlp", mutates_args=())
+def _op_theoric_mlp(x: torch.Tensor, w_gate_up: torch.Tensor, w_down: torch.Tensor) -> torch.Tensor:
+    _record_stat("fused_mlp")
+    out = torch.empty((x.size(0), 5120), dtype=torch.bfloat16, device=x.device)
+    if x.size(0) > 0:
+        ws_part, ws_sem, ws_lt = _get_gemm_workspace(x.device)
+        get_ext().launch_theoric_mlp(x, w_gate_up, w_down, out, ws_part, ws_sem, ws_lt)
+    return out
+
+
+@_op_theoric_mlp.register_fake
+def _(x: torch.Tensor, w_gate_up: torch.Tensor, w_down: torch.Tensor) -> torch.Tensor:
+    return torch.empty((x.size(0), 5120), dtype=torch.bfloat16, device=x.device)
 
 
 @torch.library.custom_op("theoric_qwen38::qk_rmsnorm_mrope_flex", mutates_args=())
@@ -2196,6 +2796,7 @@ def install_vllm_qwen38_patch(
     use_fused_qkv_kvcache: bool = True,
     full_attn_mode: Optional[str] = None,
     enable_prefill: Optional[bool] = None,
+    enable_gemm: Optional[bool] = None,
     preload_ext: bool = True,
 ) -> dict[str, bool]:
     """Patch vLLM's Qwen3.5 / Qwen3.8-27B decode AND prefill operators in-process.
@@ -2215,6 +2816,10 @@ def install_vllm_qwen38_patch(
         full_attn_mode = os.environ.get("THEORIC_QWEN38_FULL_ATTN", "auto")
     if enable_prefill is None:
         enable_prefill = os.environ.get("THEORIC_QWEN38_PREFILL", "1").strip().lower() not in (
+            "0", "false", "off", "no"
+        )
+    if enable_gemm is None:
+        enable_gemm = os.environ.get("THEORIC_QWEN38_GEMM", "1").strip().lower() not in (
             "0", "false", "off", "no"
         )
     os.environ.setdefault("THEORIC_QWEN38_PATCH", "vllm")
@@ -3142,6 +3747,45 @@ def install_vllm_qwen38_patch(
             _orig_gdn_fwd_cuda = vllm_gdn.QwenGatedDeltaNetAttention.forward_cuda
 
             def _fast_gdn_fwd_cuda(self, hidden_states: torch.Tensor, qkvz_input=None) -> torch.Tensor:
+                if (
+                    enable_gemm
+                    and not getattr(self, "_theoric_merged_in_proj_done", False)
+                    and hidden_states.is_cuda
+                    and not torch.compiler.is_compiling()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    self._theoric_merged_in_proj_done = True
+                    self._theoric_merged_in_proj_w = None
+                    try:
+                        if (
+                            self.tp_size == 1
+                            and not self.gqa_interleaved_layout
+                            and _get_qkey(self.in_proj_qkvz) is None
+                            and _get_qkey(self.in_proj_ba) is None
+                            and getattr(self.in_proj_qkvz, "bias", None) is None
+                            and getattr(self.in_proj_ba, "bias", None) is None
+                        ):
+                            w_qkvz = getattr(self.in_proj_qkvz, "weight", None)
+                            w_ba = getattr(self.in_proj_ba, "weight", None)
+                            if (
+                                isinstance(w_qkvz, torch.Tensor)
+                                and isinstance(w_ba, torch.Tensor)
+                                and w_qkvz.shape == (16384, 5120)
+                                and w_ba.shape == (96, 5120)
+                                and w_qkvz.dtype == torch.bfloat16
+                                and w_ba.dtype == torch.bfloat16
+                            ):
+                                w_merged = torch.empty((16480, 5120), dtype=torch.bfloat16, device=w_qkvz.device)
+                                w_merged[:16384].copy_(w_qkvz.data)
+                                w_merged[16384:].copy_(w_ba.data)
+                                w_qkvz.data = w_merged[:16384]
+                                w_ba.data = w_merged[16384:]
+                                self._theoric_merged_in_proj_w = w_merged
+                                _, _, ws_lt = _get_gemm_workspace(w_merged.device)
+                                get_ext().prewarm_cublaslt_shape(w_merged, ws_lt)
+                    except Exception:
+                        self._theoric_merged_in_proj_w = None
+
                 num_tokens = hidden_states.size(0)
                 if (
                     0 < num_tokens <= max_decode_tokens
@@ -3176,23 +3820,30 @@ def install_vllm_qwen38_patch(
                         if 0 < n_act <= num_tokens:
                             resolved = _resolve_conv_state_strides(self.kv_cache[0])
                             if resolved is not None:
-                                qkvz_in = hidden_states if qkvz_input is None else qkvz_input
-                                ba_stream = getattr(self, "_ba_stream", None)
-                                if ba_stream is None:
-                                    mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
-                                    ba, _ = self.in_proj_ba(hidden_states)
+                                w_merged = getattr(self, "_theoric_merged_in_proj_w", None) if enable_gemm else None
+                                if w_merged is not None and hidden_states.is_contiguous():
+                                    _record_stat("gdn_merged_in_proj")
+                                    qkvz_ba = _op_theoric_linear(hidden_states, w_merged)
+                                    mixed_qkvz = qkvz_ba[:, :16384]
+                                    ba = qkvz_ba[:, 16384:]
                                 else:
-                                    start, done = self._ba_events
-                                    max_ov = getattr(vllm_gdn, "_BA_PROJ_OVERLAP_MAX_TOKENS", 64)
-                                    mixed_qkvz, (ba,) = vllm_gdn.execute_in_parallel(
-                                        lambda: self.in_proj_qkvz(qkvz_in)[0],
-                                        [lambda: self.in_proj_ba(hidden_states)[0]],
-                                        start,
-                                        [done],
-                                        [ba_stream],
-                                        enable=num_tokens <= max_ov
-                                        and torch.cuda.is_current_stream_capturing(),
-                                    )
+                                    qkvz_in = hidden_states if qkvz_input is None else qkvz_input
+                                    ba_stream = getattr(self, "_ba_stream", None)
+                                    if ba_stream is None:
+                                        mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
+                                        ba, _ = self.in_proj_ba(hidden_states)
+                                    else:
+                                        start, done = self._ba_events
+                                        max_ov = getattr(vllm_gdn, "_BA_PROJ_OVERLAP_MAX_TOKENS", 64)
+                                        mixed_qkvz, (ba,) = vllm_gdn.execute_in_parallel(
+                                            lambda: self.in_proj_qkvz(qkvz_in)[0],
+                                            [lambda: self.in_proj_ba(hidden_states)[0]],
+                                            start,
+                                            [done],
+                                            [ba_stream],
+                                            enable=num_tokens <= max_ov
+                                            and torch.cuda.is_current_stream_capturing(),
+                                        )
                                 cs_base, dim_s, tap_s = resolved
                                 slots = attn_meta.non_spec_state_indices_tensor[:n_act]
                                 slots_i32 = (
@@ -3203,7 +3854,10 @@ def install_vllm_qwen38_patch(
                                 conv_w = self.conv1d.weight.view(10240, 4)
                                 qkv_slice = mixed_qkvz[:n_act, :10240]
                                 z_slice = mixed_qkvz[:n_act, 10240:16384]
-                                b_slice, a_slice = self.split_ba(ba[:n_act])
+                                try:
+                                    b_slice, a_slice = self.split_ba(ba[:n_act])
+                                except RuntimeError:
+                                    b_slice, a_slice = self.split_ba(ba[:n_act].contiguous())
 
                                 _record_stat("causal_conv1d")
                                 _op_conv1d_flex(
@@ -3269,6 +3923,121 @@ def install_vllm_qwen38_patch(
     except Exception:
         patched["gated_delta_rule_packed_decode"] = False
 
+    # 8. Matrix-Streaming Decode Dispatch: Fused Qwen3NextMLP + UnquantizedLinearMethod + ParallelLMHead
+    if enable_gemm:
+        try:
+            mlp_classes = []
+            for mod_name, cls_name in (
+                ("vllm.model_executor.models.qwen3_next", "Qwen3NextMLP"),
+                ("vllm.models.qwen3_5.nvidia.model", "Qwen3NextMLP"),
+                ("vllm.model_executor.models.qwen3_5", "Qwen3_5MLP"),
+            ):
+                try:
+                    mod = __import__(mod_name, fromlist=[cls_name])
+                    cls = getattr(mod, cls_name, None)
+                    if cls is not None and cls not in mlp_classes:
+                        mlp_classes.append(cls)
+                except Exception:
+                    pass
+
+            for mlp_cls in mlp_classes:
+                if getattr(mlp_cls, "_theoric_gemm_mlp_patched", False):
+                    continue
+                _orig_mlp_fwd = mlp_cls.forward
+
+                def _make_fast_mlp(_orig):
+                    def _fast_mlp_fwd(self, x: torch.Tensor, *args, **kwargs):
+                        if (
+                            not args
+                            and (not kwargs or all(v is None for v in kwargs.values()))
+                            and isinstance(x, torch.Tensor)
+                            and x.is_cuda
+                            and x.dtype == torch.bfloat16
+                            and x.shape[-1] == 5120
+                            and ((x.numel() <= 32 * 5120) or torch.compiler.is_compiling())
+                            and x.is_contiguous()
+                        ):
+                            gu_layer = getattr(self, "gate_up_proj", None)
+                            dn_layer = getattr(self, "down_proj", None)
+                            w_gu = getattr(gu_layer, "weight", None)
+                            w_dn = getattr(dn_layer, "weight", None)
+                            if (
+                                isinstance(w_gu, torch.Tensor)
+                                and isinstance(w_dn, torch.Tensor)
+                                and w_gu.shape == (34816, 5120)
+                                and w_dn.shape == (5120, 17408)
+                                and w_gu.dtype == torch.bfloat16
+                                and w_dn.dtype == torch.bfloat16
+                                and w_gu.is_contiguous()
+                                and w_dn.is_contiguous()
+                                and getattr(gu_layer, "bias", None) is None
+                                and getattr(dn_layer, "bias", None) is None
+                                and getattr(dn_layer, "tp_size", 1) == 1
+                                and type(getattr(gu_layer, "quant_method", None)).__name__ == "UnquantizedLinearMethod"
+                                and type(getattr(dn_layer, "quant_method", None)).__name__ == "UnquantizedLinearMethod"
+                            ):
+                                out_2d = _op_theoric_mlp(x.view(-1, 5120), w_gu, w_dn)
+                                return out_2d.view_as(x)
+                        return _orig(self, x, *args, **kwargs)
+
+                    return _fast_mlp_fwd
+
+                mlp_cls.forward = _make_fast_mlp(_orig_mlp_fwd)
+                mlp_cls._theoric_gemm_mlp_patched = True
+            patched["Qwen3NextMLP_gemm"] = bool(mlp_classes)
+        except Exception:
+            patched["Qwen3NextMLP_gemm"] = False
+
+        try:
+            from vllm.model_executor.layers import linear as vllm_lin_mod
+
+            lin_method_classes = []
+            if hasattr(vllm_lin_mod, "UnquantizedLinearMethod"):
+                lin_method_classes.append(vllm_lin_mod.UnquantizedLinearMethod)
+            try:
+                from vllm.model_executor.layers import vocab_parallel_embedding as vllm_vpe_mod
+                emb_cls = getattr(vllm_vpe_mod, "UnquantizedEmbeddingMethod", None)
+                if emb_cls is not None and "apply" in emb_cls.__dict__:
+                    lin_method_classes.append(emb_cls)
+            except Exception:
+                pass
+
+            for lm_cls in lin_method_classes:
+                if getattr(lm_cls, "_theoric_gemm_lin_patched", False):
+                    continue
+                _orig_apply = lm_cls.apply
+
+                def _make_fast_apply(_orig):
+                    def _fast_lin_apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None):
+                        if (
+                            bias is None
+                            and isinstance(x, torch.Tensor)
+                            and x.is_cuda
+                            and x.dtype == torch.bfloat16
+                            and x.is_contiguous()
+                        ):
+                            w = getattr(layer, "weight", None)
+                            if (
+                                isinstance(w, torch.Tensor)
+                                and w.dtype == torch.bfloat16
+                                and w.dim() == 2
+                                and w.shape in _QWEN38_LINEAR_SHAPES
+                                and x.shape[-1] == w.shape[1]
+                                and ((x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling())
+                                and w.is_contiguous()
+                            ):
+                                out_2d = _op_theoric_linear(x.view(-1, w.shape[1]), w)
+                                return out_2d.view(*x.shape[:-1], w.shape[0])
+                        return _orig(self, layer, x, bias)
+
+                    return _fast_lin_apply
+
+                lm_cls.apply = _make_fast_apply(_orig_apply)
+                lm_cls._theoric_gemm_lin_patched = True
+            patched["UnquantizedLinearMethod_gemm"] = bool(lin_method_classes)
+        except Exception:
+            patched["UnquantizedLinearMethod_gemm"] = False
+
     _LAST_PATCHED_MAP = dict(patched)
     return patched
 
@@ -3283,6 +4052,7 @@ def install_sglang_qwen38_patch(
     use_fused_qkv_kvcache: bool = True,
     full_attn_mode: Optional[str] = None,
     enable_prefill: Optional[bool] = None,
+    enable_gemm: Optional[bool] = None,
     preload_ext: bool = True,
 ) -> dict[str, bool]:
     """Patch SGLang's Qwen3.5 / Qwen3.8-27B decode AND prefill operators in-process.
@@ -3303,6 +4073,10 @@ def install_sglang_qwen38_patch(
         full_attn_mode = os.environ.get("THEORIC_QWEN38_FULL_ATTN", "auto")
     if enable_prefill is None:
         enable_prefill = os.environ.get("THEORIC_QWEN38_PREFILL", "1").strip().lower() not in (
+            "0", "false", "off", "no"
+        )
+    if enable_gemm is None:
+        enable_gemm = os.environ.get("THEORIC_QWEN38_GEMM", "1").strip().lower() not in (
             "0", "false", "off", "no"
         )
     os.environ.setdefault("THEORIC_QWEN38_PATCH", "sglang")
@@ -4120,6 +4894,55 @@ def install_sglang_qwen38_patch(
 
             def _fast_sgl_gdn_fwd(self, hidden_states: torch.Tensor, forward_batch):
                 if (
+                    enable_gemm
+                    and not getattr(self, "_theoric_sgl_merged_in_proj_done", False)
+                    and isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.is_cuda
+                    and not torch.compiler.is_compiling()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    self._theoric_sgl_merged_in_proj_done = True
+                    self._theoric_sgl_merged_in_proj_w = None
+                    try:
+                        existing_fused = getattr(self, "_fused_in_proj_weight", None)
+                        if (
+                            isinstance(existing_fused, torch.Tensor)
+                            and existing_fused.shape == (16480, 5120)
+                            and existing_fused.dtype == torch.bfloat16
+                            and existing_fused.is_contiguous()
+                        ):
+                            self._theoric_sgl_merged_in_proj_w = existing_fused
+                            _, _, ws_lt = _get_gemm_workspace(existing_fused.device)
+                            get_ext().prewarm_cublaslt_shape(existing_fused, ws_lt)
+                        elif (
+                            self.attn_tp_size == 1
+                            and getattr(self.in_proj_qkvz, "quant_config", None) is None
+                            and getattr(self.in_proj_ba, "quant_config", None) is None
+                            and getattr(self.in_proj_qkvz, "bias", None) is None
+                            and getattr(self.in_proj_ba, "bias", None) is None
+                        ):
+                            w_qkvz = getattr(self.in_proj_qkvz, "weight", None)
+                            w_ba = getattr(self.in_proj_ba, "weight", None)
+                            if (
+                                isinstance(w_qkvz, torch.Tensor)
+                                and isinstance(w_ba, torch.Tensor)
+                                and w_qkvz.shape == (16384, 5120)
+                                and w_ba.shape == (96, 5120)
+                                and w_qkvz.dtype == torch.bfloat16
+                                and w_ba.dtype == torch.bfloat16
+                            ):
+                                w_merged = torch.empty((16480, 5120), dtype=torch.bfloat16, device=w_qkvz.device)
+                                w_merged[:16384].copy_(w_qkvz.data)
+                                w_merged[16384:].copy_(w_ba.data)
+                                w_qkvz.data = w_merged[:16384]
+                                w_ba.data = w_merged[16384:]
+                                self._theoric_sgl_merged_in_proj_w = w_merged
+                                _, _, ws_lt = _get_gemm_workspace(w_merged.device)
+                                get_ext().prewarm_cublaslt_shape(w_merged, ws_lt)
+                    except Exception:
+                        self._theoric_sgl_merged_in_proj_w = None
+
+                if (
                     forward_batch.forward_mode.is_decode()
                     and not isinstance(hidden_states, tuple)
                     and hidden_states.is_cuda
@@ -4151,7 +4974,14 @@ def install_sglang_qwen38_patch(
                             and ssm_states[0].is_contiguous()
                         ) else None
                         if resolved is not None:
-                            proj_qkvz, proj_ba = self._forward_input_proj(hidden_states)
+                            w_merged = getattr(self, "_theoric_sgl_merged_in_proj_w", None) if enable_gemm else None
+                            if w_merged is not None and hidden_states.is_contiguous():
+                                _record_stat("gdn_merged_in_proj")
+                                qkvz_ba = _op_theoric_linear(hidden_states, w_merged)
+                                proj_qkvz = qkvz_ba[:, :16384]
+                                proj_ba = qkvz_ba[:, 16384:]
+                            else:
+                                proj_qkvz, proj_ba = self._forward_input_proj(hidden_states)
                             if (
                                 isinstance(proj_qkvz, torch.Tensor)
                                 and isinstance(proj_ba, torch.Tensor)
@@ -4226,6 +5056,322 @@ def install_sglang_qwen38_patch(
             patched["gdn_fused_superkernel"] = True
     except Exception:
         patched["TritonGDNKernel.packed_decode"] = False
+
+    # 7. SGLang Matrix-Streaming Decode Dispatch: Qwen2MoeMLP + UnquantizedLinearMethod + bf16_gemm_dispatch + LogitsProcessor
+    if enable_gemm:
+        try:
+            sgl_mlp_classes = []
+            for mod_name, cname in (
+                ("sglang.srt.models.qwen2_moe", "Qwen2MoeMLP"),
+                ("sglang.srt.models.qwen3_5", "Qwen3_5MLP"),
+                ("sglang.srt.models.qwen3_next", "Qwen3NextMLP"),
+                ("sglang.srt.models.qwen3", "Qwen3MLP"),
+                ("sglang.srt.models.qwen2", "Qwen2MLP"),
+            ):
+                try:
+                    mod = __import__(mod_name, fromlist=[cname])
+                    c = getattr(mod, cname, None)
+                    if c is not None and c not in sgl_mlp_classes:
+                        sgl_mlp_classes.append(c)
+                except Exception:
+                    pass
+            for mlp_cls in sgl_mlp_classes:
+                if getattr(mlp_cls, "_theoric_sgl_gemm_mlp_patched", False):
+                    continue
+                _orig_sgl_mlp = mlp_cls.forward
+
+                def _make_sgl_mlp(_orig):
+                    def _fast_sgl_mlp(self, x: torch.Tensor, *args, **kwargs):
+                        if (
+                            not args
+                            and (not kwargs or all(v is None for v in kwargs.values()))
+                            and not getattr(self, "_enable_silu_fp4_quant_fusion", False)
+                            and isinstance(x, torch.Tensor)
+                            and x.is_cuda
+                            and x.dtype == torch.bfloat16
+                            and x.shape[-1] == 5120
+                            and ((x.numel() <= 32 * 5120) or torch.compiler.is_compiling())
+                            and x.is_contiguous()
+                        ):
+                            gu_layer = getattr(self, "gate_up_proj", None)
+                            dn_layer = getattr(self, "down_proj", None)
+                            w_gu = getattr(gu_layer, "weight", None)
+                            w_dn = getattr(dn_layer, "weight", None)
+                            if (
+                                isinstance(w_gu, torch.Tensor)
+                                and isinstance(w_dn, torch.Tensor)
+                                and w_gu.shape == (34816, 5120)
+                                and w_dn.shape == (5120, 17408)
+                                and w_gu.dtype == torch.bfloat16
+                                and w_dn.dtype == torch.bfloat16
+                                and w_gu.is_contiguous()
+                                and w_dn.is_contiguous()
+                                and getattr(gu_layer, "bias", None) is None
+                                and getattr(dn_layer, "bias", None) is None
+                                and getattr(dn_layer, "tp_size", 1) == 1
+                                and getattr(dn_layer, "input_size_per_partition", 17408) == 17408
+                                and type(getattr(gu_layer, "quant_method", None)).__name__ == "UnquantizedLinearMethod"
+                                and type(getattr(dn_layer, "quant_method", None)).__name__ == "UnquantizedLinearMethod"
+                            ):
+                                out_2d = _op_theoric_mlp(x.view(-1, 5120), w_gu, w_dn)
+                                return out_2d.view_as(x)
+                        return _orig(self, x, *args, **kwargs)
+
+                    return _fast_sgl_mlp
+
+                mlp_cls.forward = _make_sgl_mlp(_orig_sgl_mlp)
+                mlp_cls._theoric_sgl_gemm_mlp_patched = True
+            patched["Qwen3_5MLP_gemm"] = bool(sgl_mlp_classes)
+        except Exception:
+            patched["Qwen3_5MLP_gemm"] = False
+
+        try:
+            # Prevent SGLang 1.0.0's `LinearBase.__init__` `wrap_method_with_debug_kernel_once(self.quant_method, "apply", ...)`
+            # from stamping a pre-patch instance-dict `self.quant_method.__dict__["apply"]` that shadows class-level `apply`!
+            try:
+                from sglang.srt.layers import linear as sgl_lin_mod
+                if hasattr(sgl_lin_mod, "wrap_method_with_debug_kernel_once"):
+                    sgl_lin_mod.wrap_method_with_debug_kernel_once = lambda *a, **kw: None
+            except Exception:
+                pass
+
+            sgl_lm_classes = []
+            for mod_name, cname in (
+                ("sglang.srt.layers.quantization.unquant", "UnquantizedLinearMethod"),
+                ("sglang.srt.layers.linear", "UnquantizedLinearMethod"),
+                ("sglang.srt.layers.vocab_parallel_embedding", "UnquantizedEmbeddingMethod"),
+            ):
+                try:
+                    mod = __import__(mod_name, fromlist=[cname])
+                    c = getattr(mod, cname, None)
+                    if c is not None and c not in sgl_lm_classes and hasattr(c, "apply"):
+                        sgl_lm_classes.append(c)
+                except Exception:
+                    pass
+            for lm_cls in sgl_lm_classes:
+                if getattr(lm_cls, "_theoric_sgl_gemm_lin_patched", False):
+                    continue
+                _orig_sgl_apply = lm_cls.apply
+
+                def _make_sgl_apply(_orig):
+                    def _fast_sgl_apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None):
+                        if (
+                            bias is None
+                            and isinstance(x, torch.Tensor)
+                            and x.is_cuda
+                            and x.dtype == torch.bfloat16
+                            and x.is_contiguous()
+                        ):
+                            w = getattr(layer, "weight", None)
+                            if (
+                                isinstance(w, torch.Tensor)
+                                and w.dtype == torch.bfloat16
+                                and w.dim() == 2
+                                and tuple(w.shape) in _QWEN38_LINEAR_SHAPES
+                                and x.shape[-1] == w.shape[1]
+                                and ((x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling())
+                                and w.is_contiguous()
+                            ):
+                                out_2d = _op_theoric_linear(x.view(-1, w.shape[1]), w)
+                                return out_2d.view(*x.shape[:-1], w.shape[0])
+                        return _orig(self, layer, x, bias)
+
+                    return _fast_sgl_apply
+
+                lm_cls.apply = _make_sgl_apply(_orig_sgl_apply)
+
+                if hasattr(lm_cls, "apply_with_addend"):
+                    _orig_sgl_apply_add = lm_cls.apply_with_addend
+
+                    def _make_sgl_apply_add(_orig_add):
+                        def _fast_sgl_apply_add(
+                            self,
+                            layer: torch.nn.Module,
+                            x: torch.Tensor,
+                            addend: torch.Tensor,
+                            bias: Optional[torch.Tensor] = None,
+                        ):
+                            if (
+                                bias is None
+                                and isinstance(x, torch.Tensor)
+                                and isinstance(addend, torch.Tensor)
+                                and x.is_cuda
+                                and x.dtype == torch.bfloat16
+                                and addend.dtype == torch.bfloat16
+                                and x.is_contiguous()
+                                and addend.is_contiguous()
+                            ):
+                                w = getattr(layer, "weight", None)
+                                if (
+                                    isinstance(w, torch.Tensor)
+                                    and w.dtype == torch.bfloat16
+                                    and w.dim() == 2
+                                    and tuple(w.shape) in _QWEN38_LINEAR_SHAPES
+                                    and x.shape[-1] == w.shape[1]
+                                    and ((x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling())
+                                    and addend.numel() == (x.numel() // w.shape[1]) * w.shape[0]
+                                    and w.is_contiguous()
+                                ):
+                                    m_rows = x.numel() // w.shape[1]
+                                    out_2d = _op_theoric_linear_addend(
+                                        x.view(m_rows, w.shape[1]), w, addend.view(m_rows, w.shape[0])
+                                    )
+                                    return out_2d.view_as(addend)
+                            return _orig_add(self, layer, x, addend, bias)
+
+                        return _fast_sgl_apply_add
+
+                    lm_cls.apply_with_addend = _make_sgl_apply_add(_orig_sgl_apply_add)
+
+                if hasattr(lm_cls, "apply_into"):
+                    _orig_sgl_apply_into = lm_cls.apply_into
+
+                    def _make_sgl_apply_into(_orig_into):
+                        def _fast_sgl_apply_into(
+                            self,
+                            layer: torch.nn.Module,
+                            x: torch.Tensor,
+                            output: torch.Tensor,
+                            bias: Optional[torch.Tensor] = None,
+                        ):
+                            if (
+                                bias is None
+                                and isinstance(x, torch.Tensor)
+                                and isinstance(output, torch.Tensor)
+                                and x.is_cuda
+                                and x.ndim == 2
+                                and ((x.shape[0] <= 32) or torch.compiler.is_compiling())
+                                and x.dtype == torch.bfloat16
+                                and output.dtype == torch.bfloat16
+                                and x.is_contiguous()
+                                and output.is_contiguous()
+                            ):
+                                w = getattr(layer, "weight", None)
+                                if (
+                                    isinstance(w, torch.Tensor)
+                                    and w.dtype == torch.bfloat16
+                                    and w.dim() == 2
+                                    and tuple(w.shape) in _QWEN38_LINEAR_SHAPES
+                                    and x.shape[1] == w.shape[1]
+                                    and output.shape == (x.shape[0], w.shape[0])
+                                    and w.is_contiguous()
+                                ):
+                                    _op_theoric_linear_into(x, w, output)
+                                    return output
+                            return _orig_into(self, layer, x, output, bias)
+
+                        return _fast_sgl_apply_into
+
+                    lm_cls.apply_into = _make_sgl_apply_into(_orig_sgl_apply_into)
+
+                lm_cls._theoric_sgl_gemm_lin_patched = True
+
+            # Also intercept SGLang 1.0.0 `_bf16_gemm_dispatch_impl` (used directly by merged GDN `in_proj` & `apply_with_addend`)
+            try:
+                from sglang.srt.layers.quantization import unquant as sgl_unq
+                if hasattr(sgl_unq, "_bf16_gemm_dispatch_impl") and not getattr(
+                    sgl_unq, "_theoric_bf16_dispatch_patched", False
+                ):
+                    _orig_bf16_disp = sgl_unq._bf16_gemm_dispatch_impl
+
+                    def _fast_bf16_disp(
+                        x: torch.Tensor,
+                        weight: torch.Tensor,
+                        bias: Optional[torch.Tensor],
+                        addend: Optional[torch.Tensor] = None,
+                    ) -> torch.Tensor:
+                        if (
+                            bias is None
+                            and isinstance(x, torch.Tensor)
+                            and isinstance(weight, torch.Tensor)
+                            and x.is_cuda
+                            and x.dtype == torch.bfloat16
+                            and weight.dtype == torch.bfloat16
+                            and weight.dim() == 2
+                            and tuple(weight.shape) in _QWEN38_LINEAR_SHAPES
+                            and x.shape[-1] == weight.shape[1]
+                            and ((x.numel() <= 32 * weight.shape[1]) or torch.compiler.is_compiling())
+                            and x.is_contiguous()
+                            and weight.is_contiguous()
+                        ):
+                            m_rows = x.numel() // weight.shape[1]
+                            if (
+                                addend is not None
+                                and isinstance(addend, torch.Tensor)
+                                and addend.dtype == torch.bfloat16
+                                and addend.is_contiguous()
+                                and addend.numel() == m_rows * weight.shape[0]
+                            ):
+                                out_2d = _op_theoric_linear_addend(
+                                    x.view(m_rows, weight.shape[1]), weight, addend.view(m_rows, weight.shape[0])
+                                )
+                                return out_2d.view_as(addend)
+                            if addend is None:
+                                out_2d = _op_theoric_linear(x.view(m_rows, weight.shape[1]), weight)
+                                return out_2d.view(*x.shape[:-1], weight.shape[0])
+                        return _orig_bf16_disp(x, weight, bias, addend=addend)
+
+                    sgl_unq._bf16_gemm_dispatch_impl = _fast_bf16_disp
+                    sgl_unq._theoric_bf16_dispatch_patched = True
+            except Exception:
+                pass
+
+            # Intercept SGLang 1.0.0 `LogitsProcessor._compute_lm_head` for BF16 `[248320, 5120]` `lm_head`
+            try:
+                from sglang.srt.layers import logits_processor as sgl_lp
+                if hasattr(sgl_lp, "LogitsProcessor") and hasattr(sgl_lp.LogitsProcessor, "_compute_lm_head") and not getattr(
+                    sgl_lp.LogitsProcessor, "_theoric_lm_head_patched", False
+                ):
+                    _orig_comp_lm = sgl_lp.LogitsProcessor._compute_lm_head
+
+                    def _fast_comp_lm(
+                        self,
+                        hidden_states: torch.Tensor,
+                        lm_head,
+                        embedding_bias: Optional[torch.Tensor] = None,
+                        *,
+                        out: Optional[torch.Tensor] = None,
+                    ) -> torch.Tensor:
+                        if (
+                            embedding_bias is None
+                            and not getattr(self, "use_fp32_lm_head", False)
+                            and not getattr(self, "use_fp32_lm_head_output", False)
+                            and getattr(self, "rl_on_policy_target", None) is None
+                            and not (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+                            and isinstance(hidden_states, torch.Tensor)
+                            and hidden_states.is_cuda
+                            and hidden_states.ndim == 2
+                            and ((hidden_states.shape[0] <= 32) or torch.compiler.is_compiling())
+                            and hidden_states.dtype == torch.bfloat16
+                            and hidden_states.is_contiguous()
+                        ):
+                            w_lm = getattr(lm_head, "weight", None)
+                            if (
+                                isinstance(w_lm, torch.Tensor)
+                                and w_lm.dtype == torch.bfloat16
+                                and w_lm.shape == (248320, 5120)
+                                and hidden_states.shape[1] == 5120
+                                and w_lm.is_contiguous()
+                            ):
+                                if (
+                                    out is not None
+                                    and out.dtype == torch.bfloat16
+                                    and out.is_contiguous()
+                                    and out.shape == (hidden_states.shape[0], 248320)
+                                ):
+                                    _op_theoric_linear_into(hidden_states, w_lm, out)
+                                    return out
+                                return _op_theoric_linear(hidden_states, w_lm)
+                        return _orig_comp_lm(self, hidden_states, lm_head, embedding_bias, out=out)
+
+                    sgl_lp.LogitsProcessor._compute_lm_head = _fast_comp_lm
+                    sgl_lp.LogitsProcessor._theoric_lm_head_patched = True
+            except Exception:
+                pass
+
+            patched["UnquantizedLinearMethod_gemm"] = bool(sgl_lm_classes)
+        except Exception:
+            patched["UnquantizedLinearMethod_gemm"] = False
 
     _LAST_PATCHED_MAP = dict(patched)
     return patched
