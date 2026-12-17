@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+theoric_qwen38/_prebuilt/*.so
+theoric_qwen38/_prebuilt/*.o
+theoric_qwen38/_prebuilt/build.ninja
+theoric_qwen38/_prebuilt/.ninja_*

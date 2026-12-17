@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "theoric-qwen38"
+version = "0.2.0"
+description = "TSim-optimized Hopper (sm_90a) & Blackwell (sm_100a) CUDA kernels and drop-in Modal / vLLM / SGLang patcher for Qwen/Qwen3.8-27B"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+  {name = "Theoric Labs", email = "harsh@theoric.com"},
+]
+keywords = ["cuda", "qwen", "vllm", "sglang", "modal", "h200", "b200", "gated-deltanet"]
+
+[project.scripts]
+theoric-qwen38-precompile = "theoric_qwen38.precompile:main"
+
+[tool.setuptools]
+packages = ["theoric_qwen38"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+theoric_qwen38 = ["csrc/*.cu", "_prebuilt/.gitkeep", "_prebuilt/*.so"]
