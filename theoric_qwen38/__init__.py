@@ -40,7 +40,7 @@ from .ext import (
 )
 from .precompile import precompile
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 patch_vllm = install_vllm_qwen38_patch
 patch_sglang = install_sglang_qwen38_patch

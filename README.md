@@ -1,10 +1,10 @@
-# Theoric CUDA Kernels for `Qwen/Qwen3.8-27B` (`v0.5.1`)
+# Theoric CUDA Kernels for `Qwen/Qwen3.8-27B` (`v0.6.0`)
 
 Drop-in Hopper (`sm_90a`) and Blackwell (`sm_100a`) CUDA C++ kernels and a zero-GPU simulator optimization suite for **`Qwen/Qwen3.8-27B`** (`55.56 GB` BF16, 64-layer hybrid Gated DeltaNet + Full-Attention), supporting **`vLLM 0.35.0`** and **`SGLang 1.0.0`** on Modal or bare metal.
 
-**Headline end-to-end result on physical NVIDIA H200 (`TP=1`, BF16, CUDA Graphs):** **`+8.07%` throughput (`68.91 -> 74.47 tok/s`, `-1,101 us/step`) in `vLLM 0.35.0`** and **`+6.53%` (`69.54 -> 74.08 tok/s`, `-881 us/step`) in `SGLang 1.0.0`** at `B=1`, with `+3.45%` to `+6.01%` end-to-end gains across `B=2..16`.
+**Headline end-to-end result on physical NVIDIA H200 (`TP=1`, BF16, CUDA Graphs):** **`+7.60%` throughput (`68.98 -> 74.22 tok/s`, `-1,031 us/step`) and `1,001.03 tok/s` E2E (`1,029.50 tok/s` pure decode) at `B=16` in `vLLM 0.35.0`**, and **`+7.34%` (`67.96 -> 72.95 tok/s`, `-998 us/step`) at `B=1` with `+4.00%` to `+6.51%` across `B=2..16` (plus `100%` positive TTFT gains) in `SGLang 1.0.0`**.
 
-All 48 shipped CUDA kernels were designed, verified against IEEE-754 FP32 reference oracles, and ranked zero-GPU on **Theoric TSim** ([sim.theoric.com](https://sim.theoric.com)) before silicon validation. You can replay every archived simulator-to-silicon receipt offline or iterate on your own kernels against the public TSim API without reserving a GPU.
+All 50 shipped CUDA kernels were designed, verified against IEEE-754 FP32 reference oracles, and ranked zero-GPU on **Theoric TSim** ([sim.theoric.com](https://sim.theoric.com)) before silicon validation. You can replay every archived simulator-to-silicon receipt offline or iterate on your own kernels against the public TSim API without reserving a GPU.
 
 [Quickstart](#quickstart) · [Benchmarks](docs/benchmarks.md) · [Integration](docs/integration.md) · [Kernel Inventory](docs/kernel-inventory.md) · [Correctness](docs/correctness.md) · [Methodology](docs/methodology.md) · [TSim Recipe](tsim_search/README.md) · [AGENTS.md](AGENTS.md)
 
@@ -12,19 +12,19 @@ All 48 shipped CUDA kernels were designed, verified against IEEE-754 FP32 refere
 
 ## End-to-End Performance (Physical NVIDIA H200)
 
-Verified from [tsim_search/receipts/e2e_h200_v050_ab.json](tsim_search/receipts/e2e_h200_v050_ab.json) (generated tokens/s on a single physical NVIDIA H200 SXM, `141 GB` HBM3e, `TP=1`, BF16):
+Verified from [tsim_search/receipts/e2e_h200_v060_ab.json](tsim_search/receipts/e2e_h200_v060_ab.json) (generated tokens/s on a single physical NVIDIA H200 SXM, `141 GB` HBM3e, `TP=1`, BF16):
 
 | Batch | Stock vLLM | Theoric vLLM | Gain | Stock SGLang | Theoric SGLang | Gain |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 | 68.91 | 74.47 | 8.07% | 69.54 | 74.08 | 6.53% |
-| 2 | 135.22 | 140.66 | 4.02% | 134.05 | 139.56 | 4.11% |
-| 4 | 265.65 | 280.53 | 5.60% | 263.24 | 276.64 | 5.09% |
-| 8 | 513.22 | 539.97 | 5.21% | 503.06 | 533.28 | 6.01% |
-| 16 | 965.88 | 999.20 | 3.45% | 925.85 | 966.93 | 4.44% |
+| 1 | 68.98 | 74.22 | 7.60% | 67.96 | 72.95 | 7.34% |
+| 2 | 135.39 | 139.85 | 3.29% | 130.84 | 136.07 | 4.00% |
+| 4 | 265.69 | 279.67 | 5.26% | 257.50 | 272.63 | 5.88% |
+| 8 | 512.99 | 537.88 | 4.85% | 491.57 | 523.55 | 6.51% |
+| 16 | 969.98 | 1001.03 | 3.20% | 904.30 | 955.76 | 5.69% |
 
 ### Benchmark Configuration & Methodology
 
-- **Model & hardware:** `Qwen/Qwen3.8-27B` (`55.56 GB` BF16 weights, 64 layers: 48 Gated DeltaNet + 16 Full-Attention, `hidden_size=5120`, `intermediate_size=17408`, `vocab_size=248320`), `TP=1`, single physical NVIDIA H200 SXM, CUDA 13.0.3 (`nvcc`), `theoric-qwen38` `v0.5.0` kernels (unchanged in `v0.5.1`).
+- **Model & hardware:** `Qwen/Qwen3.8-27B` (`55.56 GB` BF16 weights, 64 layers: 48 Gated DeltaNet + 16 Full-Attention, `hidden_size=5120`, `intermediate_size=17408`, `vocab_size=248320`), `TP=1`, single physical NVIDIA H200 SXM, CUDA 13.0.3 (`nvcc`), `theoric-qwen38` `v0.6.0` kernels (`50` zero-spill entrypoints + Cold-L2 auto-tuned `cuBLASLt` `D = A*B + C` residual epilogues).
 - **vLLM configuration:** `vllm==0.35.0`, `VLLM_ENABLE_V1_MULTIPROCESSING=0`, `dtype="bfloat16"`, `max_model_len=8192`, `max_num_batched_tokens=8192`, `enable_prefix_caching=False`, `gpu_memory_utilization=0.88`, `max_num_seqs=32`, full CUDA Graphs enabled.
 - **SGLang configuration:** `sglang==1.0.0`, `dtype="bfloat16"`, `tp_size=1`, `context_length=8192`, `chunked_prefill_size=8192`, `disable_radix_cache=True`, `mem_fraction_static=0.84`, `cuda_graph_max_bs_decode=16`, `disable_prefill_cuda_graph=True`.
 - **Decode protocol & aggregation:** `temperature=0.0`, `ignore_eos=True`, generation lengths `gl=256` (`B=1..8`) and `gl=128` (`B=16`), subtraction baseline `gs=16`, 2 warmup generations (`gs` then `gl`), `5` timed trials per setting, **median** aggregation. End-to-end throughput is `(B * gl) / median(t_long)`; decode step latency is `(median(t_long) - median(t_short)) / (gl - gs)`.
@@ -33,9 +33,9 @@ Verified from [tsim_search/receipts/e2e_h200_v050_ab.json](tsim_search/receipts/
 
 | Metric Class | Measured Result (Physical H200 unless marked TSim) | Scope & Interpretation |
 |---|---|---|
-| **End-to-end throughput** | `vLLM`: `+8.07%` (`B=1`) to `+3.45%` (`B=16`); `SGLang`: `+6.53%` (`B=1`) to `+4.44%` (`B=16`) | Full serving loop (`modal_e2e_ab.py`): prompt prefill + decode + scheduling + sampling. |
-| **Decode step latency** | `vLLM`: `14.458 -> 13.357 ms` (`-1,101 us`, `B=1`) down to `16.141 -> 15.582 ms` (`-559 us`, `B=16`); `SGLang`: `14.052 -> 13.171 ms` (`-881 us`, `B=1`) down to `15.938 -> 15.209 ms` (`-729 us`, `B=16`) | Pure per-token step delta via `gl - gs` subtraction. With `THEORIC_QWEN38_GEMM=0` (non-GEMM + prefill only), vLLM `B=1` saves `-234 us/step` (`+1.58%`), so matrix-streaming kernels provide `-867 us/step` of the `-1,101 us` gain. |
-| **End-to-end Prefill / TTFT (`v0.5.0`)** | `vLLM`: `B=1,N=2048` `169.86 -> 167.30 ms` (`+1.53%`), `B=1,N=4096` `333.66 -> 329.23 ms` (`+1.34%`), `B=4,N=2048` `651.34 -> 645.77 ms` (`+0.86%`), `B=1,N=512` `60.91 -> 61.06 ms` (`-0.24%`); `SGLang`: `B=1,N=2048` `169.04 -> 167.55 ms` (`+0.89%`), `B=4,N=2048` `653.03 -> 652.51 ms` (`+0.08%`), `B=1,N=512` `95.51 -> 103.04 ms` (`-7.31%`), `B=1,N=4096` `333.20 -> 337.41 ms` (`-1.25%`) | Uncached `max_tokens=1`, 2 warmups, median of 5–7 trials. GEMM-dominated prefill leaves smaller E2E TTFT headroom than isolated non-GEMM prefill microbenchmarks (`1.06x..1.15x` vLLM / `1.55x..3.16x` SGLang Cold-L2 on H200; `1.03x..1.33x` vLLM / `2.00x..2.60x` SGLang on B200). |
+| **End-to-end throughput** | `vLLM`: `+7.60%` (`B=1`) to `+3.20%` (`B=16`, **`1,001.03 tok/s`**); `SGLang`: `+7.34%` (`B=1`) to `+5.69%` (`B=16`, up to `+6.51%` at `B=8`) | Full serving loop (`modal_e2e_ab.py`): prompt prefill + decode + scheduling + sampling. |
+| **Decode step latency** | `vLLM`: `14.439 -> 13.408 ms` (`-1,031 us`, `B=1`) down to `16.053 -> 15.542 ms` (`-511 us`, `B=16`, `1,029.50 tok/s` pure decode); `SGLang`: `14.376 -> 13.378 ms` (`-998 us`, `B=1`) down to `16.276 -> 15.377 ms` (`-899 us`, `B=16`, `1,040.48 tok/s` pure decode) | Pure per-token step delta via `gl - gs` subtraction. With `THEORIC_QWEN38_GEMM=0` (non-GEMM + prefill only), vLLM `B=1` saves `-227 us/step` (`+1.57%`), so matrix-streaming kernels provide `-804 us/step` of the `-1,031 us` gain. |
+| **End-to-end Prefill / TTFT (`v0.6.0`)** | `SGLang` (`100%` positive across all regimes via patched 2D/3D/4D `RMSNormGated`): `B=1,N=512` `103.56 -> 99.63 ms` (`+3.94%`), `B=1,N=2048` `170.04 -> 169.80 ms` (`+0.14%`), `B=1,N=4096` `339.78 -> 337.46 ms` (`+0.69%`), `B=4,N=2048` `659.13 -> 655.29 ms` (`+0.58%`); `vLLM`: `B=1,N=4096` `335.87 -> 333.63 ms` (`+0.67%`), `B=4,N=2048` `657.42 -> 651.25 ms` (`+0.95%`), `B=1,N=512` `60.85 -> 63.08 ms` (`-3.54%`), `B=1,N=2048` `169.94 -> 171.44 ms` (`-0.87%`) | Uncached `max_tokens=1`, 2 warmups, median of 5–7 trials. GEMM-dominated prefill leaves smaller E2E TTFT headroom than isolated non-GEMM prefill microbenchmarks (`1.06x..1.15x` vLLM / `1.55x..3.16x` SGLang Cold-L2 on H200; `1.03x..1.33x` vLLM / `2.00x..2.60x` SGLang on B200). |
 | **Individual kernel speedups** | `1.10x..1.24x` on `B=1` matrix projections, `1.04x..1.08x` on `B=2..16` MLP/down, `1.20x..5.48x` Cold-L2 on non-GEMM decode, `1.58x` on 16-layer Full-Attention (`B=1, L=128`) | Isolated per-op CUPTI (`32 ns`) / CUDA-Event microbenchmarks (see Kernel Inventory below). |
 | **Estimated 64-layer matrix-weighted latency** | `15.444 -> 13.424 ms` (`-2,020 us`, `1.15x`) at `B=1`; `-781` to `-968 us` (`1.05x..1.07x`) at `B=2..16` | Sum of isolated Cold-L2 CUPTI matrix timings across all 257 projections/step; larger than realized E2E delta because isolated Cold-L2 flushes exceed steady-state L2 reuse and exclude attention + framework overhead. |
 | **Simulator predictions (TSim)** | `6.07%` MAPE (`4.47%` median APE) on `v0.5.0` GEMM v2; `11.09%` MAPE (`n=95`) across production suites excl. Target 2; `31/35` (`88.6%`) top-1 ranking accuracy (`0.56%` mean regret) | Modeled virtual silicon cycles (`nvidia/h200_sxm`, `nvidia/b200_sxm`), never mixed with physical GPU timings. |
@@ -127,15 +127,15 @@ TSIM_API_KEY="tsim_..." python3 tsim_search/agent_opt_example.py --live --gpu H2
 
 ---
 
-## Kernel Inventory (`48` Shipped CUDA Entrypoints across `21` Families + `cuBLASLt` Fallback)
+## Kernel Inventory (`50` Shipped CUDA Entrypoints across `21` Families + `cuBLASLt` Fallback)
 
-All 48 entrypoints in [theoric_qwen38/csrc/qwen38_27b_kernels.cu](theoric_qwen38/csrc/qwen38_27b_kernels.cu) compile with `0` bytes stack frame and `0` register spills on both `sm_90a` and `sm_100a`.
+All 50 entrypoints in [theoric_qwen38/csrc/qwen38_27b_kernels.cu](theoric_qwen38/csrc/qwen38_27b_kernels.cu) compile with `0` bytes stack frame and `0` register spills on both `sm_90a` and `sm_100a`.
 
 | Qwen Sub-Workload (`Calls/Step`) | Optimized Kernel(s) | Stock Baseline Replaced | Hardware Support | Measured Speedup (Physical Silicon) |
 |---|---|---|---|---|
-| **MLP Gate+Up+SwiGLU** (`64×`, `34816×5120`) | `mlp_gate_up_swiglu_l1_m1` (`B=1`), 2-launch Persistent Zero-Fence `streamk_mlp_gate_up_swiglu_m16_bn32` + `fixup` (`B=2..16`) | cuBLASLt GEMM + `silu_and_mul` | H200 verified; B200 compiled + TSim | H200 CUPTI: **`1.10x`** (`B=1`, `3,888 GB/s`), **`1.04x..1.05x`** (`B=2..16`) |
-| **MLP Down Projection** (`64×`, `5120×17408`) | `gemv_l1_m1` (`B=1`), `cpasync_hmma_m16_bn32` (`ns=4`, `B=2..16`) | cuBLASLt / `at::matmul` | H200 verified; B200 compiled + TSim | H200 CUPTI: **`1.16x`** (`1.19x` +res `B=1`), **`1.04x..1.08x`** (`B=4..16`) |
-| **GDN Input Projection** (`48×`, `16480×5120`) | `gemv_l1_m1` (`B=1`), `gemv_l1_m4` (`B=2`), cached `cuBLASLt` (`B=3..32`) | Stock `at::matmul` | H200 verified; B200 compiled + TSim | H200 CUPTI: **`1.24x`** (`B=1`), **`1.15x`** (`B=2`), **`1.13x..1.15x`** (`B=4..32`) |
+| **MLP Gate+Up+SwiGLU** (`64×`, `34816×5120`) | `mlp_gate_up_swiglu_l1_m1` (`B=1`), 2-launch `streamk_mlp_gate_up_swiglu_m16_bn32` + `fixup` (`B=2..12`), 1-launch `sk1k_mlp_gate_up_swiglu_m16_bn32` (`G=544`, `B=13..16`) | cuBLASLt GEMM + `silu_and_mul` | H200 verified; B200 compiled + TSim | H200 CUPTI: **`1.10x`** (`B=1`, `3,888 GB/s`), **`1.04x..1.05x`** (`B=2..16`, `-64` fixup launches at `B=13..16`) |
+| **MLP Down Projection** (`64×`, `5120×17408`) | `gemv_l1_m1` (`B=1`), `cpasync_v6_hmma_m16_bn32` (`B=2` no-res) & `cpasync_hmma_m16_bn32` (`ns=4`, `B=2..16`) | cuBLASLt / `at::matmul` | H200 verified; B200 compiled + TSim | H200 CUPTI: **`1.16x`** (`1.19x` +res `B=1`), **`1.04x..1.08x`** (`B=2..16`) |
+| **GDN Input Projection** (`48×`, `16480×5120`) | `gemv_l1_w4r1_m1` (`B=1`), `gemv_l1_m4` (`B=2`), Cold-L2 auto-tuned `cuBLASLt` (`B=3..32`) | Stock `at::matmul` | H200 verified; B200 compiled + TSim | H200 CUPTI: **`1.24x`** (`B=1`), **`1.15x`** (`B=2`), **`1.13x..1.15x`** (`B=4..32`) |
 | **Output Projections** (`64×`, `5120×6144`) | `gemv_l1_w4r1_m1` (`B=1`), `cpasync_warpk4_m16_bn8` (`B=2`), stock fallback (`B>=3`) | Stock `at::matmul` | H200 verified; B200 compiled + TSim | H200 CUPTI: **`1.23x`** (`B=1`, `23.10 -> 18.72 us`) |
 | **Full-Attn QKV Proj** (`16×`, `14336×5120`) | `gemv_l1_w4r1_m1` (`B=1`), `gemv_l1_m4` (`B=2`), cached `cuBLASLt` (`B=9..16`) | Stock `at::matmul` | H200 verified; B200 compiled + TSim | H200 CUPTI: **`1.17x`** (`B=1`, `45.57 -> 38.85 us`), `1.02x` (`B=16`) |
 | **LM Head** (`1×`, `248320×5120`) | Shape-cached `cuBLASLt` (`B<=32` in SGLang `LogitsProcessor`) | Default PyTorch `matmul` | H200 verified | H200 CUPTI: **`1.07x..1.09x`** (`623.5 -> 580.0 us` at `B=1`) |
@@ -180,9 +180,9 @@ Computed directly from [tsim_sim_to_silicon_ledger.json](tsim_search/receipts/ts
 - **Supported shapes & precision:** Hardcoded for `Qwen/Qwen3.8-27B` BF16 (`hidden_size=5120`, `intermediate_size=17408`, `24Q/4KV D=256`, `16K/48V D=128`, `conv_dim=10240 K=4`, `vocab_size=248320`) at `TP=1` on Hopper (`sm_90a`) and Blackwell (`sm_100a`) GPUs.
 - **Automatic fallback:** Any non-matching tensor shape, `M > 32` linear prefill, `B > 16` custom MLP/HMMA batch, long-context full-attention (`B * L > 2048` in `auto` mode), or `THEORIC_QWEN38_GEMM=0` automatically falls back to stock PyTorch / `cuBLASLt` / `FlashAttention` kernels.
 - **End-to-end greedy generation parity (transparent accounting):**
-  - On `e2e_h200_v050_ab.json` with `THEORIC_QWEN38_GEMM=1`, the 2,048-token prefill -> 32-token greedy check matches **`32/32` (`True`)** in both `vLLM 0.35.0` and `SGLang 1.0.0`.
-  - On the 4 × 128-token greedy short prompts, **`THEORIC_QWEN38_GEMM=0`** (non-GEMM + prefill only) matches **`4/4`** in vLLM, while **`THEORIC_QWEN38_GEMM=1`** records **`3/4` exact matches in vLLM** and **`2/4` exact matches in SGLang**. This is expected BF16 non-associativity: custom K-reduction order in `w4r1` / Stream-K / `cuBLASLt` differs by `<= 1` BF16 ULP per projection, which can occasionally flip an argmax tie over 64 layers × 128 autoregressive steps. Set `THEORIC_QWEN38_GEMM=0` if strict stock-GEMM greedy token reproducibility is required over maximum decode throughput.
+  - On `e2e_h200_v060_ab.json` with `THEORIC_QWEN38_GEMM=1`, the 2,048-token prefill -> 32-token greedy check matches **`32/32` (`True`)** in both `vLLM 0.35.0` and `SGLang 1.0.0`.
+  - On the 4 × 128-token greedy short prompts, **`THEORIC_QWEN38_GEMM=0`** (non-GEMM + prefill only) matches **`4/4`** in vLLM, while **`THEORIC_QWEN38_GEMM=1`** records **`3/4` exact matches in vLLM** and **`3/4` exact matches in SGLang** (up from `2/4` in `v0.5.0`). This is expected BF16 non-associativity: custom K-reduction order in `w4r1` / Stream-K / `cuBLASLt` differs by `<= 1` BF16 ULP per projection, which can occasionally flip an argmax tie over 64 layers × 128 autoregressive steps. Set `THEORIC_QWEN38_GEMM=0` if strict stock-GEMM greedy token reproducibility is required over maximum decode throughput.
 - **Unsupported configurations:** Tensor parallelism `TP > 1` (sharded `N`/`K` dimensions fall back to stock ops), FP8 / INT4 / AWQ / GPTQ quantized weights, pre-Hopper GPUs (`sm_80`/`sm_89`), and unbenchmarked physical B200 end-to-end serving.
 - **Experimental work NOT enabled in production:**
-  - *V5 Fused RMSNorm+GEMM & single-launch `sk1k`*: TSim caught a real cross-CTA memory-ordering bug (fixed via `fence_acq_rel_gpu()`, `35/35` deterministic on H200), but physical H200 CUPTI returned **`60/60 keep_current_v050`** (`0.0 us/step` gain) due to duplicated norm compute and register pressure; retained `v0.5.0` dispatch.
+  - *Per-CTA Fused RMSNorm+GEMM*: While `v0.6.0` promoted 1-launch `fence_acq_rel_gpu()` `sk1k_mlp_gate_up_swiglu_m16_bn32_b128` (`G=544` at `B=13..16`) and `cpasync_v6_hmma_m16_bn32_b128` (`B=2` `mlp_down`, `46/46` bit-exact SHA-256 parity on H200 CUPTI), fusing `RMSNorm` into every GEMV/Stream-K CTA duplicated norm work across output-tile CTAs and remained disabled (`0.0 us/step` gain over standalone `rmsnorm1_b640_v8` + projection).
   - *Programmatic Dependent Launch (PDL)*: Modeled-only in TSim (`-21.03%` H200 / `-25.89%` B200 isolated 96-row; `-1.42%` H200 merged 16,480-row with an experimental 96-bit queue; missing-wait hazards caught). Physical GPU validation is pending; **disabled in production** (see `python3 tsim_search/experimental_pdl_demo.py`).

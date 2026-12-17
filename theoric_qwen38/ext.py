@@ -171,6 +171,7 @@ _QWEN38_LINEAR_SHAPES: frozenset[tuple[int, int]] = frozenset({
 
 # Pointer-stable per-device workspace for Split-K skinny GEMM + cuBLASLt (CUDA-Graph safe)
 _GEMM_WORKSPACES: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_MLP_INTER_WORKSPACES: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _get_gemm_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -178,12 +179,40 @@ def _get_gemm_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tenso
     cur = _GEMM_WORKSPACES.get(dev_idx)
     if cur is not None:
         return cur
-    # Supports both 4-split [4, 32, 16480] and Stream-K [2 * 528, 32, 64] partial accumulators (8.25 MiB)
-    ws_part = torch.empty((2 * 528 * 32 * 64,), dtype=torch.float32, device=device)
+    # Supports 4-split [4, 32, 16480] and Stream-K [2 * 660, 32, 64] partial accumulators (10.31 MiB)
+    ws_part = torch.empty((2 * 660 * 32 * 64,), dtype=torch.float32, device=device)
     ws_sem = torch.zeros((248320 // 4,), dtype=torch.int32, device=device)
     ws_lt = torch.empty((32 * 1024 * 1024,), dtype=torch.uint8, device=device)
     _GEMM_WORKSPACES[dev_idx] = (ws_part, ws_sem, ws_lt)
     return ws_part, ws_sem, ws_lt
+
+
+def _get_mlp_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """L2-pinned persistent [32, 17408] & [32, 34816] BF16 buffers shared across all 64 MLP layers."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cur = _MLP_INTER_WORKSPACES.get(dev_idx)
+    if cur is not None:
+        return cur
+    ws_inter = torch.empty((32, 17408), dtype=torch.bfloat16, device=device)
+    ws_gu = torch.empty((32, 34816), dtype=torch.bfloat16, device=device)
+    _MLP_INTER_WORKSPACES[dev_idx] = (ws_inter, ws_gu)
+    return ws_inter, ws_gu
+
+
+_PREWARMED_LT_SHAPES_PY: set[tuple[int, int, int]] = set()
+
+
+def _maybe_prewarm_shape_py(w: torch.Tensor) -> None:
+    """Eagerly Cold-L2 auto-tune `w` on first encounter (even during M > 32 startup dummy prefill)."""
+    dev_idx = w.device.index if w.device.index is not None else 0
+    skey = (dev_idx, int(w.shape[0]), int(w.shape[1]))
+    if skey in _PREWARMED_LT_SHAPES_PY:
+        return
+    if torch.compiler.is_compiling() or not w.is_cuda or torch.cuda.is_current_stream_capturing():
+        return
+    _PREWARMED_LT_SHAPES_PY.add(skey)
+    _, _, ws_lt = _get_gemm_workspace(w.device)
+    get_ext().prewarm_cublaslt_shape(w, ws_lt)
 
 # Pointer-stable per-device workspace for self-resetting atomic Split-KV GQA decode
 _GQA_SPLITK_WORKSPACES: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]] = {}
@@ -299,10 +328,14 @@ _CPP_BINDINGS = r"""
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
 #include <cublasLt.h>
+#include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <stdint.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 extern "C" {
 void qwen38_rmsnorm1_b640_v8(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, uint32_t, float);
@@ -359,6 +392,8 @@ void qwen38_gemv_l1_w4r1_m1_b128(const __nv_bfloat16*, const __nv_bfloat16*, con
 void qwen38_gemv_l1_w4r1_m4_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t, uint32_t);
 void qwen38_streamk_mlp_gate_up_swiglu_m16_bn32_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, float*, uint32_t, uint32_t, uint32_t);
 void qwen38_streamk_mlp_swiglu_fixup_bf16(const float*, __nv_bfloat16*, uint32_t, uint32_t, uint32_t, uint32_t);
+void qwen38_sk1k_mlp_gate_up_swiglu_m16_bn32_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, float*, uint32_t*, uint32_t, uint32_t, uint32_t);
+void qwen38_cpasync_v6_hmma_m16_bn32_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, float*, uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 }
 
 static inline const __nv_bfloat16* bf16_ptr(const torch::Tensor& t) {
@@ -1049,15 +1084,44 @@ void launch_gdn_prefill_gating(
 }
 
 // ----------------------------------------------------------------------------
-// Silicon-Calibrated Decode Matrix Dispatcher + C++ cuBLASLt Auto-Tuned Cache
+// Silicon-Calibrated Decode Matrix Dispatcher + Cold-L2 cuBLASLt/ATen Auto-Tuner
 // ----------------------------------------------------------------------------
 
 namespace {
 
+struct TunedLtEntry {
+    bool has_lt_algo = false;
+    bool prefer_aten_no_res = false;
+    cublasLtMatmulAlgo_t algo_no_res{};
+    bool has_lt_res_algo = false;
+    cublasLtMatmulAlgo_t algo_with_res{};
+};
+
 static std::mutex g_lt_mu;
 static cublasLtHandle_t g_lt_handles[16] = {nullptr};
-static std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> g_lt_algo_cache;
+static std::unordered_map<uint64_t, TunedLtEntry> g_lt_algo_cache;
 static std::unordered_set<uint64_t> g_lt_prewarmed_shapes;
+static std::atomic<uint64_t> g_fast_prewarmed_keys[32] = {};
+
+static inline bool is_shape_prewarmed_fast(uint64_t skey) {
+    for (int i = 0; i < 32; ++i) {
+        const uint64_t k = g_fast_prewarmed_keys[i].load(std::memory_order_acquire);
+        if (k == skey) return true;
+        if (k == 0ULL) return false;
+    }
+    return false;
+}
+
+static inline void publish_shape_prewarmed_fast(uint64_t skey) {
+    for (int i = 0; i < 32; ++i) {
+        uint64_t cur = g_fast_prewarmed_keys[i].load(std::memory_order_relaxed);
+        if (cur == skey) return;
+        if (cur == 0ULL) {
+            g_fast_prewarmed_keys[i].store(skey, std::memory_order_release);
+            return;
+        }
+    }
+}
 
 static inline cublasLtHandle_t get_lt_handle(int dev_idx) {
     const int d = (dev_idx >= 0 && dev_idx < 16) ? dev_idx : 0;
@@ -1098,8 +1162,8 @@ static inline int default_heuristic_pick(uint32_t M, uint32_t N, int valid_cnt) 
         want = (M <= 16u) ? 2 : 1;
     } else if (N == 16480u) {
         want = (M <= 4u) ? 1 : 2;
-    } else if (N == 14336u && M == 16u) {
-        want = 1;
+    } else if (N == 14336u && M >= 16u) {
+        want = (M == 16u) ? 1 : 2;
     }
     return (want < valid_cnt) ? want : 0;
 }
@@ -1109,9 +1173,13 @@ static void tune_one_lt_bucket_eager(
     uint32_t mb,
     uint32_t N,
     uint32_t K,
-    const __nv_bfloat16* pw,
-    const __nv_bfloat16* px,
-    __nv_bfloat16* py,
+    const torch::Tensor& w,
+    const torch::Tensor& w_t,
+    const torch::Tensor& x_full,
+    torch::Tensor& y_full,
+    const torch::Tensor& res_full,
+    void* l2_flush_ptr,
+    size_t l2_flush_bytes,
     void* lt_ws,
     size_t lt_ws_bytes,
     cudaStream_t stream
@@ -1121,6 +1189,13 @@ static void tune_one_lt_bucket_eager(
         std::lock_guard<std::mutex> lk(g_lt_mu);
         if (g_lt_algo_cache.find(key) != g_lt_algo_cache.end()) return;
     }
+
+    auto x_sub = x_full.narrow(0, 0, static_cast<int64_t>(mb));
+    auto y_sub = y_full.narrow(0, 0, static_cast<int64_t>(mb));
+    const __nv_bfloat16* pw = bf16_ptr(w);
+    const __nv_bfloat16* px = bf16_ptr(x_sub);
+    __nv_bfloat16* py = bf16_mut_ptr(y_sub);
+    const __nv_bfloat16* pres = bf16_ptr(res_full);
 
     cublasLtHandle_t lt = get_lt_handle(dev_idx);
     cublasLtMatmulDesc_t opDesc = nullptr;
@@ -1144,105 +1219,211 @@ static void tune_one_lt_bucket_eager(
         pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask)
     );
 
-    cublasLtMatmulHeuristicResult_t heur[12];
+    constexpr int MAX_HEUR = 32;
+    cublasLtMatmulHeuristicResult_t heur[MAX_HEUR];
     int ret_cnt = 0;
-    cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 10, heur, &ret_cnt);
+    cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, MAX_HEUR, heur, &ret_cnt);
 
-    const float alpha = 1.0f, beta = 0.0f;
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
+    const float alpha = 1.0f, beta_zero = 0.0f, beta_one = 1.0f;
 
-    float best_ms = 1e30f;
-    int best_i = -1;
+    // Warm up ATen cuBLAS handle once untimed so handle creation never distorts Cold-L2 comparison
+    at::matmul_out(y_sub, x_sub, w_t);
+
+    cudaEvent_t sc_ev0[MAX_HEUR], sc_ev1[MAX_HEUR];
+    bool valid[MAX_HEUR] = {false};
     for (int i = 0; i < ret_cnt; ++i) {
+        cudaEventCreate(&sc_ev0[i]);
+        cudaEventCreate(&sc_ev1[i]);
         if (heur[i].state != CUBLAS_STATUS_SUCCESS) continue;
+        cudaMemsetAsync(l2_flush_ptr, (i + 1) & 0xFF, l2_flush_bytes, stream);
+        cudaEventRecord(sc_ev0[i], stream);
         cublasStatus_t st = cublasLtMatmul(
-            lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
+            lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta_zero, py, cDesc, py, cDesc,
             &heur[i].algo, lt_ws, lt_ws_bytes, stream
         );
-        if (st != CUBLAS_STATUS_SUCCESS) continue;
-        cudaEventRecord(ev0, stream);
-        for (int r = 0; r < 3; ++r) {
-            cublasLtMatmul(
-                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
-                &heur[i].algo, lt_ws, lt_ws_bytes, stream
-            );
+        cudaEventRecord(sc_ev1[i], stream);
+        valid[i] = (st == CUBLAS_STATUS_SUCCESS);
+    }
+    cudaStreamSynchronize(stream);
+
+    std::vector<std::pair<float, int>> ranked;
+    ranked.reserve(ret_cnt);
+    for (int i = 0; i < ret_cnt; ++i) {
+        if (valid[i]) {
+            float ms = 1e30f;
+            cudaEventElapsedTime(&ms, sc_ev0[i], sc_ev1[i]);
+            ranked.emplace_back(ms, i);
         }
-        cudaEventRecord(ev1, stream);
-        cudaEventSynchronize(ev1);
-        float ms = 1e30f;
-        cudaEventElapsedTime(&ms, ev0, ev1);
-        if (best_i < 0 || ms < best_ms) {
-            best_ms = ms;
-            best_i = i;
-        }
+        cudaEventDestroy(sc_ev0[i]);
+        cudaEventDestroy(sc_ev1[i]);
+    }
+    std::sort(ranked.begin(), ranked.end());
+
+    cudaEvent_t r_ev0[3], r_ev1[3];
+    for (int r = 0; r < 3; ++r) {
+        cudaEventCreate(&r_ev0[r]);
+        cudaEventCreate(&r_ev1[r]);
     }
 
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    const int n_finalists = std::min<int>(4, static_cast<int>(ranked.size()));
+    float best_lt_ms = 1e30f;
+    int best_i = -1;
+    std::vector<std::pair<float, int>> finalist_order;
+    finalist_order.reserve(ranked.size());
+
+    for (int f = 0; f < n_finalists; ++f) {
+        const int idx = ranked[f].second;
+        for (int r = 0; r < 3; ++r) {
+            cudaMemsetAsync(l2_flush_ptr, (f * 3 + r + 17) & 0xFF, l2_flush_bytes, stream);
+            cudaEventRecord(r_ev0[r], stream);
+            cublasLtMatmul(
+                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta_zero, py, cDesc, py, cDesc,
+                &heur[idx].algo, lt_ws, lt_ws_bytes, stream
+            );
+            cudaEventRecord(r_ev1[r], stream);
+        }
+        cudaEventSynchronize(r_ev1[2]);
+        float sum_ms = 0.0f;
+        for (int r = 0; r < 3; ++r) {
+            float mr = 0.0f;
+            cudaEventElapsedTime(&mr, r_ev0[r], r_ev1[r]);
+            sum_ms += mr;
+        }
+        finalist_order.emplace_back(sum_ms, idx);
+        if (best_i < 0 || sum_ms < best_lt_ms) {
+            best_lt_ms = sum_ms;
+            best_i = idx;
+        }
+    }
+    std::sort(finalist_order.begin(), finalist_order.end());
+    for (int f = n_finalists; f < static_cast<int>(ranked.size()); ++f) {
+        finalist_order.emplace_back(ranked[f].first * 3.0f, ranked[f].second);
+    }
+
+    // Head-to-head Cold-L2 measurement of PyTorch default `at::matmul_out` (`cuBLAS`)
+    for (int r = 0; r < 3; ++r) {
+        cudaMemsetAsync(l2_flush_ptr, (r + 91) & 0xFF, l2_flush_bytes, stream);
+        cudaEventRecord(r_ev0[r], stream);
+        at::matmul_out(y_sub, x_sub, w_t);
+        cudaEventRecord(r_ev1[r], stream);
+    }
+    cudaEventSynchronize(r_ev1[2]);
+    float aten_ms = 0.0f;
+    for (int r = 0; r < 3; ++r) {
+        float mr = 0.0f;
+        cudaEventElapsedTime(&mr, r_ev0[r], r_ev1[r]);
+        aten_ms += mr;
+    }
+
+    TunedLtEntry entry;
+    if (best_i >= 0) {
+        entry.has_lt_algo = true;
+        entry.algo_no_res = heur[best_i].algo;
+        entry.prefer_aten_no_res = (aten_ms < best_lt_ms * 0.995f);
+    } else {
+        entry.prefer_aten_no_res = true;
+    }
+
+    // For `N == 5120` (`out_proj_6144` & `mlp_down`), lock a 1-launch fused `D = A*B + C` (`C != D`) algo
+    if (N == 5120u) {
+        for (const auto& pr : finalist_order) {
+            const int idx = pr.second;
+            cublasStatus_t st_res = cublasLtMatmul(
+                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta_one, pres, cDesc, py, cDesc,
+                &heur[idx].algo, lt_ws, lt_ws_bytes, stream
+            );
+            if (st_res == CUBLAS_STATUS_SUCCESS) {
+                entry.has_lt_res_algo = true;
+                entry.algo_with_res = heur[idx].algo;
+                break;
+            }
+        }
+        cudaStreamSynchronize(stream);
+    }
+
+    for (int r = 0; r < 3; ++r) {
+        cudaEventDestroy(r_ev0[r]);
+        cudaEventDestroy(r_ev1[r]);
+    }
     cublasLtMatmulPreferenceDestroy(pref);
     cublasLtMatrixLayoutDestroy(aDesc);
     cublasLtMatrixLayoutDestroy(bDesc);
     cublasLtMatrixLayoutDestroy(cDesc);
     cublasLtMatmulDescDestroy(opDesc);
 
-    if (best_i >= 0) {
+    {
         std::lock_guard<std::mutex> lk(g_lt_mu);
-        g_lt_algo_cache[key] = heur[best_i].algo;
+        g_lt_algo_cache[key] = entry;
     }
 }
 
 static void maybe_prewarm_lt_shape_eager(
     const torch::Tensor& w,
     torch::Tensor& lt_ws,
-    const torch::Tensor* x_opt,
-    torch::Tensor* y_opt,
     cudaStream_t stream
 ) {
     const int dev_idx = w.get_device();
     const uint32_t N = static_cast<uint32_t>(w.size(0));
     const uint32_t K = static_cast<uint32_t>(w.size(1));
     const uint64_t skey = make_shape_key(dev_idx, N, K);
-    {
-        std::lock_guard<std::mutex> lk(g_lt_mu);
-        if (g_lt_prewarmed_shapes.find(skey) != g_lt_prewarmed_shapes.end()) return;
-    }
+    if (is_shape_prewarmed_fast(skey)) return;
+
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
         return;
     }
     {
         std::lock_guard<std::mutex> lk(g_lt_mu);
-        if (g_lt_prewarmed_shapes.find(skey) != g_lt_prewarmed_shapes.end()) return;
+        if (g_lt_prewarmed_shapes.find(skey) != g_lt_prewarmed_shapes.end()) {
+            publish_shape_prewarmed_fast(skey);
+            return;
+        }
         g_lt_prewarmed_shapes.insert(skey);
     }
 
-    torch::Tensor x_buf, y_buf;
-    const __nv_bfloat16* px = nullptr;
-    __nv_bfloat16* py = nullptr;
-    if (x_opt && y_opt && x_opt->size(0) >= 32 && y_opt->size(0) >= 32) {
-        px = bf16_ptr(*x_opt);
-        py = bf16_mut_ptr(*y_opt);
+    // Temporary 64 MiB L2 flush buffer (> 50 MiB H200 L2) + scratch I/O (`0` permanent VRAM!)
+    constexpr size_t L2_FLUSH_BYTES = 64ULL * 1024ULL * 1024ULL;
+    auto l2_flush = at::empty({static_cast<int64_t>(L2_FLUSH_BYTES)}, w.options().dtype(at::kByte));
+    auto x_buf = at::zeros({32, static_cast<int64_t>(K)}, w.options());
+    auto y_buf = at::empty({32, static_cast<int64_t>(N)}, w.options());
+    auto res_buf = at::zeros({32, static_cast<int64_t>(N)}, w.options());
+    auto w_t = w.t();
+
+    uint32_t buckets[7];
+    int n_buckets = 0;
+    if ((N == 34816u && K == 5120u) || (N == 5120u && K == 17408u)) {
+        // Custom kernels handle M = 1..16; only tune M in [17..32]
+        buckets[n_buckets++] = 24u;
+        buckets[n_buckets++] = 32u;
+    } else if ((N == 5120u && K == 6144u) || (N == 16480u && K == 5120u) ||
+               (N == 16384u && K == 5120u) || (N == 14336u && K == 5120u)) {
+        // Custom kernels handle M = 1..2; tune M in [3..32]
+        buckets[n_buckets++] = 4u;
+        buckets[n_buckets++] = 8u;
+        buckets[n_buckets++] = 16u;
+        buckets[n_buckets++] = 24u;
+        buckets[n_buckets++] = 32u;
     } else {
-        x_buf = at::zeros({32, static_cast<int64_t>(K)}, w.options());
-        y_buf = at::empty({32, static_cast<int64_t>(N)}, w.options());
-        px = bf16_ptr(x_buf);
-        py = bf16_mut_ptr(y_buf);
+        // `lm_head` [248320, 5120] uses cuBLASLt across M = 1..32
+        const uint32_t all_b[7] = {1u, 2u, 4u, 8u, 16u, 24u, 32u};
+        for (int i = 0; i < 7; ++i) buckets[n_buckets++] = all_b[i];
     }
 
-    const uint32_t buckets[7] = {1u, 2u, 4u, 8u, 16u, 24u, 32u};
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < n_buckets; ++i) {
         tune_one_lt_bucket_eager(
-            dev_idx, buckets[i], N, K, bf16_ptr(w), px, py,
+            dev_idx, buckets[i], N, K, w, w_t, x_buf, y_buf, res_buf,
+            l2_flush.data_ptr(), L2_FLUSH_BYTES,
             lt_ws.data_ptr(), static_cast<size_t>(lt_ws.numel()), stream
         );
     }
+    cudaStreamSynchronize(stream);
+    publish_shape_prewarmed_fast(skey);
 }
 
 static bool run_tuned_cublaslt_bf16(
     const __nv_bfloat16* px,
     const __nv_bfloat16* pw,
+    const __nv_bfloat16* pres_opt,
     __nv_bfloat16* py,
     uint32_t M,
     uint32_t N,
@@ -1250,8 +1431,27 @@ static bool run_tuned_cublaslt_bf16(
     void* lt_ws,
     size_t lt_ws_bytes,
     cudaStream_t stream,
-    int dev_idx
+    int dev_idx,
+    bool* out_prefer_aten_no_res = nullptr
 ) {
+    const uint32_t mb = bucket_m32(M);
+    const uint64_t key = make_lt_key(dev_idx, mb, N, K);
+    TunedLtEntry entry;
+    bool have_entry = false;
+    {
+        std::lock_guard<std::mutex> lk(g_lt_mu);
+        auto it = g_lt_algo_cache.find(key);
+        if (it != g_lt_algo_cache.end()) {
+            entry = it->second;
+            have_entry = true;
+        }
+    }
+
+    if (pres_opt == nullptr && have_entry && entry.prefer_aten_no_res) {
+        if (out_prefer_aten_no_res) *out_prefer_aten_no_res = true;
+        return false;
+    }
+
     cublasLtHandle_t lt = get_lt_handle(dev_idx);
     cublasLtMatmulDesc_t opDesc = nullptr;
     cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
@@ -1263,25 +1463,27 @@ static bool run_tuned_cublaslt_bf16(
     cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_16BF, K, M, K);
     cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_16BF, N, M, N);
 
-    const uint32_t mb = bucket_m32(M);
-    const uint64_t key = make_lt_key(dev_idx, mb, N, K);
-    cublasLtMatmulAlgo_t algo;
-    bool have_algo = false;
-    {
-        std::lock_guard<std::mutex> lk(g_lt_mu);
-        auto it = g_lt_algo_cache.find(key);
-        if (it != g_lt_algo_cache.end()) {
-            algo = it->second;
-            have_algo = true;
-        }
-    }
-
-    const float alpha = 1.0f, beta = 0.0f;
+    const float alpha = 1.0f;
+    const float beta = (pres_opt != nullptr) ? 1.0f : 0.0f;
+    const __nv_bfloat16* pc = (pres_opt != nullptr) ? pres_opt : py;
     cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
-    if (have_algo) {
+
+    if (pres_opt != nullptr) {
+        if (have_entry && entry.has_lt_res_algo) {
+            st = cublasLtMatmul(
+                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, pc, cDesc, py, cDesc,
+                &entry.algo_with_res, lt_ws, lt_ws_bytes, stream
+            );
+        } else if (have_entry && entry.has_lt_algo) {
+            st = cublasLtMatmul(
+                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, pc, cDesc, py, cDesc,
+                &entry.algo_no_res, lt_ws, lt_ws_bytes, stream
+            );
+        }
+    } else if (have_entry && entry.has_lt_algo) {
         st = cublasLtMatmul(
             lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
-            &algo, lt_ws, lt_ws_bytes, stream
+            &entry.algo_no_res, lt_ws, lt_ws_bytes, stream
         );
     }
 
@@ -1295,12 +1497,12 @@ static bool run_tuned_cublaslt_bf16(
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask)
         );
-        cublasLtMatmulHeuristicResult_t heur[10];
+        cublasLtMatmulHeuristicResult_t heur[12];
         int ret_cnt = 0;
-        cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 8, heur, &ret_cnt);
+        cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 10, heur, &ret_cnt);
         cublasLtMatmulPreferenceDestroy(pref);
 
-        cublasLtMatmulAlgo_t valid_algos[10];
+        cublasLtMatmulAlgo_t valid_algos[12];
         int valid_cnt = 0;
         for (int i = 0; i < ret_cnt; ++i) {
             if (heur[i].state == CUBLAS_STATUS_SUCCESS) {
@@ -1310,13 +1512,14 @@ static bool run_tuned_cublaslt_bf16(
         if (valid_cnt > 0) {
             int pick = default_heuristic_pick(M, N, valid_cnt);
             st = cublasLtMatmul(
-                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
+                lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, pc, cDesc, py, cDesc,
                 &valid_algos[pick], lt_ws, lt_ws_bytes, stream
             );
-            if (st != CUBLAS_STATUS_SUCCESS && pick != 0) {
+            for (int i = 0; st != CUBLAS_STATUS_SUCCESS && i < valid_cnt; ++i) {
+                if (i == pick) continue;
                 st = cublasLtMatmul(
-                    lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, py, cDesc, py, cDesc,
-                    &valid_algos[0], lt_ws, lt_ws_bytes, stream
+                    lt, opDesc, &alpha, pw, aDesc, px, bDesc, &beta, pc, cDesc, py, cDesc,
+                    &valid_algos[i], lt_ws, lt_ws_bytes, stream
                 );
             }
         }
@@ -1351,7 +1554,7 @@ static inline void dispatch_linear_decode_raw(
     uint32_t hr = (res_opt != nullptr) ? 1u : 0u;
 
     if (M == 1u && N <= 34816u && (N & 3u) == 0u && (K & 1023u) == 0u) {
-        if ((N == 5120u && K == 6144u) || (N == 14336u && K == 5120u)) {
+        if ((N == 5120u && K == 6144u) || (N == 14336u && K == 5120u) || (N == 16480u && K == 5120u)) {
             void* kargs[] = {&px, &pw, &pres, &py, (void*)&M, (void*)&N, (void*)&K, &hr};
             cudaLaunchKernel((const void*)qwen38_gemv_l1_w4r1_m1_b128, dim3(N, 1, 1), dim3(128, 1, 1), kargs, 0, stream);
             return;
@@ -1366,7 +1569,11 @@ static inline void dispatch_linear_decode_raw(
         if (N == 5120u && K == 17408u) {
             uint32_t ns = 4u;
             void* kargs[] = {&px, &pw, &pres, &py, &ppart, &psem, (void*)&M, (void*)&N, (void*)&K, &ns, &hr};
-            cudaLaunchKernel((const void*)qwen38_cpasync_hmma_m16_bn32_b128, dim3(N >> 5, 4, 1), dim3(128, 1, 1), kargs, 0, stream);
+            if (hr == 0u) {
+                cudaLaunchKernel((const void*)qwen38_cpasync_v6_hmma_m16_bn32_b128, dim3(N >> 5, 4, 1), dim3(128, 1, 1), kargs, 0, stream);
+            } else {
+                cudaLaunchKernel((const void*)qwen38_cpasync_hmma_m16_bn32_b128, dim3(N >> 5, 4, 1), dim3(128, 1, 1), kargs, 0, stream);
+            }
             return;
         }
         if (N == 5120u && K == 6144u) {
@@ -1382,48 +1589,25 @@ static inline void dispatch_linear_decode_raw(
         }
     }
 
-    if (M >= 3u && M <= 16u) {
-        if (N == 5120u && K == 17408u) {
-            uint32_t ns = 4u;
-            void* kargs[] = {&px, &pw, &pres, &py, &ppart, &psem, (void*)&M, (void*)&N, (void*)&K, &ns, &hr};
-            cudaLaunchKernel((const void*)qwen38_cpasync_hmma_m16_bn32_b128, dim3(N >> 5, 4, 1), dim3(128, 1, 1), kargs, 0, stream);
-            return;
-        }
-        if (N == 5120u && K == 6144u) {
-            if (res_opt != nullptr) {
-                at::addmm_out(y, *res_opt, x, w.t());
-            } else {
-                at::matmul_out(y, x, w.t());
-            }
-            return;
-        }
-        if (N == 14336u && K == 5120u && M <= 8u) {
-            if (res_opt != nullptr) {
-                at::addmm_out(y, *res_opt, x, w.t());
-            } else {
-                at::matmul_out(y, x, w.t());
-            }
-            return;
-        }
+    if (M >= 3u && M <= 16u && N == 5120u && K == 17408u) {
+        uint32_t ns = 4u;
+        void* kargs[] = {&px, &pw, &pres, &py, &ppart, &psem, (void*)&M, (void*)&N, (void*)&K, &ns, &hr};
+        cudaLaunchKernel((const void*)qwen38_cpasync_hmma_m16_bn32_b128, dim3(N >> 5, 4, 1), dim3(128, 1, 1), kargs, 0, stream);
+        return;
     }
 
-    if (M >= 17u && (N == 5120u || N == 14336u)) {
+    // All remaining decode regimes (`out_proj_6144` M>=3, `attn_qkv_proj` M>=3, `gdn_in_proj` M>=3,
+    // `mlp_down` M>=17, `lm_head` M>=1) route through Cold-L2 auto-tuned cuBLASLt / ATen (including
+    // 1-launch fused `D = A*B + C` residual epilogue when `pres != nullptr`!).
+    if (!run_tuned_cublaslt_bf16(
+            px, pw, pres, py, M, N, K,
+            ws_lt.data_ptr(), static_cast<size_t>(ws_lt.numel()),
+            stream, x.get_device())) {
         if (res_opt != nullptr) {
             at::addmm_out(y, *res_opt, x, w.t());
         } else {
             at::matmul_out(y, x, w.t());
         }
-        return;
-    }
-
-    if (res_opt != nullptr) {
-        at::addmm_out(y, *res_opt, x, w.t());
-        return;
-    }
-
-    if (!run_tuned_cublaslt_bf16(
-            px, pw, py, M, N, K, ws_lt.data_ptr(), static_cast<size_t>(ws_lt.numel()), stream, x.get_device())) {
-        at::matmul_out(y, x, w.t());
     }
 }
 
@@ -1431,9 +1615,8 @@ static inline void dispatch_linear_decode_raw(
 
 void prewarm_cublaslt_shape(torch::Tensor w, torch::Tensor ws_lt) {
     if (!w.is_cuda() || w.dim() != 2) return;
-    if (w.size(0) == 5120) return;
     auto stream = c10::cuda::getCurrentCUDAStream();
-    maybe_prewarm_lt_shape_eager(w, ws_lt, nullptr, nullptr, stream);
+    maybe_prewarm_lt_shape_eager(w, ws_lt, stream);
 }
 
 void launch_theoric_linear(
@@ -1446,13 +1629,11 @@ void launch_theoric_linear(
 ) {
     const int64_t M = x.size(0);
     if (M <= 0) return;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    maybe_prewarm_lt_shape_eager(w, ws_lt, stream);
     if (M > 32) {
         at::matmul_out(y, x, w.t());
         return;
-    }
-    auto stream = c10::cuda::getCurrentCUDAStream();
-    if (w.size(0) != 5120) {
-        maybe_prewarm_lt_shape_eager(w, ws_lt, &x, &y, stream);
     }
     dispatch_linear_decode_raw(x, w, nullptr, y, ws_part, ws_sem, ws_lt, stream);
 }
@@ -1468,11 +1649,12 @@ void launch_theoric_linear_residual(
 ) {
     const int64_t M = x.size(0);
     if (M <= 0) return;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    maybe_prewarm_lt_shape_eager(w, ws_lt, stream);
     if (M > 32) {
         at::addmm_out(y, residual, x, w.t());
         return;
     }
-    auto stream = c10::cuda::getCurrentCUDAStream();
     dispatch_linear_decode_raw(x, w, &residual, y, ws_part, ws_sem, ws_lt, stream);
 }
 
@@ -1481,12 +1663,17 @@ void launch_theoric_mlp(
     torch::Tensor w_gu,
     torch::Tensor w_down,
     torch::Tensor out,
+    torch::Tensor ws_inter,
+    torch::Tensor ws_gu,
     torch::Tensor ws_part,
     torch::Tensor ws_sem,
     torch::Tensor ws_lt
 ) {
     const int64_t M64 = x.size(0);
     if (M64 <= 0) return;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    maybe_prewarm_lt_shape_eager(w_gu, ws_lt, stream);
+    maybe_prewarm_lt_shape_eager(w_down, ws_lt, stream);
     if (M64 > 32) {
         auto gu = at::empty({M64, 34816}, x.options());
         at::matmul_out(gu, x, w_gu.t());
@@ -1495,24 +1682,21 @@ void launch_theoric_mlp(
         at::matmul_out(out, inter, w_down.t());
         return;
     }
-    auto stream = c10::cuda::getCurrentCUDAStream();
-    if (M64 > 16) {
-        maybe_prewarm_lt_shape_eager(w_gu, ws_lt, &x, nullptr, stream);
-    }
 
     const uint32_t M = static_cast<uint32_t>(M64);
     const uint32_t N_half = 17408u;
     const uint32_t K_gu = 5120u;
-    auto inter = at::empty({M64, 17408}, x.options());
+    auto inter = ws_inter.narrow(0, 0, M64);
     const __nv_bfloat16* px = bf16_ptr(x);
     const __nv_bfloat16* pw_gu = bf16_ptr(w_gu);
     __nv_bfloat16* pinter = bf16_mut_ptr(inter);
     float* psk = ws_part.data_ptr<float>();
+    uint32_t* psem = reinterpret_cast<uint32_t*>(ws_sem.data_ptr<int32_t>());
 
     if (M == 1u) {
         void* kargs[] = {&px, &pw_gu, &pinter, (void*)&M, (void*)&N_half, (void*)&K_gu};
         cudaLaunchKernel((const void*)qwen38_mlp_gate_up_swiglu_l1_m1_b128, dim3(17408u >> 2, 1, 1), dim3(128, 1, 1), kargs, 0, stream);
-    } else if (M <= 16u) {
+    } else if (M <= 12u) {
         const uint32_t num_ctas = (M <= 4u) ? 396u : 264u;
         const uint32_t num_k_tiles = K_gu >> 6;
         void* kargs_main[] = {&px, &pw_gu, &pinter, &psk, (void*)&M, (void*)&N_half, (void*)&K_gu};
@@ -1525,10 +1709,17 @@ void launch_theoric_mlp(
             (const void*)qwen38_streamk_mlp_swiglu_fixup_bf16,
             dim3(N_half >> 5, 1, 1), dim3(128, 1, 1), kargs_fix, 0, stream
         );
+    } else if (M <= 16u) {
+        // 1-launch Warp-Decoupled `K_CHUNK = 256` L1-X / Warp-Private 4-stage `cp.async` W (`0` fixup launch!)
+        void* kargs_sk1k[] = {&px, &pw_gu, &pinter, &psk, &psem, (void*)&M, (void*)&N_half, (void*)&K_gu};
+        cudaLaunchKernel(
+            (const void*)qwen38_sk1k_mlp_gate_up_swiglu_m16_bn32_b128,
+            dim3(N_half >> 5, 1, 1), dim3(128, 1, 1), kargs_sk1k, 0, stream
+        );
     } else {
-        auto gu = at::empty({M64, 34816}, x.options());
+        auto gu = ws_gu.narrow(0, 0, M64);
         if (!run_tuned_cublaslt_bf16(
-                px, pw_gu, bf16_mut_ptr(gu), M, 34816u, 5120u,
+                px, pw_gu, nullptr, bf16_mut_ptr(gu), M, 34816u, 5120u,
                 ws_lt.data_ptr(), static_cast<size_t>(ws_lt.numel()), stream, x.get_device())) {
             at::matmul_out(gu, x, w_gu.t());
         }
@@ -1644,11 +1835,11 @@ def _prepare_cuda_build_paths(cuda_home: Optional[str]) -> tuple[list[str], list
 def _normalize_arch(arch: str) -> tuple[str, str]:
     a = arch.strip().lower().replace("-", "_")
     if a in ("sm_90a", "sm90a", "sm_90", "sm90", "9.0a", "9.0", "h200", "h100"):
-        return "-arch=sm_90a", "theoric_qwen38_27b_v7_sm90"
+        return "-arch=sm_90a", "theoric_qwen38_27b_v8_sm90"
     if a in ("sm_100a", "sm100a", "sm_100", "sm100", "10.0a", "10.0", "b200", "gb200"):
-        return "-arch=sm_100a", "theoric_qwen38_27b_v7_sm100"
+        return "-arch=sm_100a", "theoric_qwen38_27b_v8_sm100"
     clean = a.replace("sm_", "").replace("sm", "")
-    return f"-arch=sm_{clean}", f"theoric_qwen38_27b_v7_sm{clean}"
+    return f"-arch=sm_{clean}", f"theoric_qwen38_27b_v8_sm{clean}"
 
 
 def _load_prebuilt_so(mod_name: str, so_path: Path):
@@ -1912,7 +2103,8 @@ def _op_theoric_mlp(x: torch.Tensor, w_gate_up: torch.Tensor, w_down: torch.Tens
     out = torch.empty((x.size(0), 5120), dtype=torch.bfloat16, device=x.device)
     if x.size(0) > 0:
         ws_part, ws_sem, ws_lt = _get_gemm_workspace(x.device)
-        get_ext().launch_theoric_mlp(x, w_gate_up, w_down, out, ws_part, ws_sem, ws_lt)
+        ws_inter, ws_gu = _get_mlp_workspace(x.device)
+        get_ext().launch_theoric_mlp(x, w_gate_up, w_down, out, ws_inter, ws_gu, ws_part, ws_sem, ws_lt)
     return out
 
 
@@ -3954,7 +4146,6 @@ def install_vllm_qwen38_patch(
                             and x.is_cuda
                             and x.dtype == torch.bfloat16
                             and x.shape[-1] == 5120
-                            and ((x.numel() <= 32 * 5120) or torch.compiler.is_compiling())
                             and x.is_contiguous()
                         ):
                             gu_layer = getattr(self, "gate_up_proj", None)
@@ -3976,8 +4167,11 @@ def install_vllm_qwen38_patch(
                                 and type(getattr(gu_layer, "quant_method", None)).__name__ == "UnquantizedLinearMethod"
                                 and type(getattr(dn_layer, "quant_method", None)).__name__ == "UnquantizedLinearMethod"
                             ):
-                                out_2d = _op_theoric_mlp(x.view(-1, 5120), w_gu, w_dn)
-                                return out_2d.view_as(x)
+                                _maybe_prewarm_shape_py(w_gu)
+                                _maybe_prewarm_shape_py(w_dn)
+                                if (x.numel() <= 32 * 5120) or torch.compiler.is_compiling():
+                                    out_2d = _op_theoric_mlp(x.view(-1, 5120), w_gu, w_dn)
+                                    return out_2d.view_as(x)
                         return _orig(self, x, *args, **kwargs)
 
                     return _fast_mlp_fwd
@@ -4023,11 +4217,12 @@ def install_vllm_qwen38_patch(
                                 and w.dim() == 2
                                 and w.shape in _QWEN38_LINEAR_SHAPES
                                 and x.shape[-1] == w.shape[1]
-                                and ((x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling())
                                 and w.is_contiguous()
                             ):
-                                out_2d = _op_theoric_linear(x.view(-1, w.shape[1]), w)
-                                return out_2d.view(*x.shape[:-1], w.shape[0])
+                                _maybe_prewarm_shape_py(w)
+                                if (x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling():
+                                    out_2d = _op_theoric_linear(x.view(-1, w.shape[1]), w)
+                                    return out_2d.view(*x.shape[:-1], w.shape[0])
                         return _orig(self, layer, x, bias)
 
                     return _fast_lin_apply
@@ -4749,15 +4944,37 @@ def install_sglang_qwen38_patch(
                 patched["fused_gdn_gating"] = False
 
             try:
-                from sglang.srt.models import qwen3_5 as sgl_q35_rng
-
                 rng_classes = []
-                if hasattr(sgl_q35_rng, "Qwen3_5RMSNormGated"):
-                    rng_classes.append(sgl_q35_rng.Qwen3_5RMSNormGated)
+                for mod_name, attr_names in (
+                    ("sglang.srt.layers.layernorm", ("RMSNormGated", "FusedRMSNormGated")),
+                    ("sglang.srt.models.qwen3_5", ("Qwen3_5RMSNormGated", "RMSNormGated")),
+                    ("sglang.srt.models.qwen3_next", ("Qwen3NextRMSNormGated", "RMSNormGated")),
+                ):
+                    try:
+                        rmod = __import__(mod_name, fromlist=list(attr_names))
+                        for aname in attr_names:
+                            c = getattr(rmod, aname, None)
+                            if isinstance(c, type) and issubclass(c, torch.nn.Module) and c not in rng_classes:
+                                rng_classes.append(c)
+                    except Exception:
+                        pass
+                try:
+                    from sglang.srt.models import qwen3_5 as sgl_q35_rng
+                    gdn_cls = getattr(sgl_q35_rng, "Qwen3_5GatedDeltaNet", None)
+                    gdn_mod = sys.modules.get(getattr(gdn_cls, "__module__", ""), sgl_q35_rng)
+                    for obj in list(getattr(gdn_mod, "__dict__", {}).values()):
+                        if (
+                            isinstance(obj, type)
+                            and issubclass(obj, torch.nn.Module)
+                            and "RMSNormGated" in obj.__name__
+                            and obj not in rng_classes
+                        ):
+                            rng_classes.append(obj)
+                except Exception:
+                    pass
                 try:
                     from sglang.srt.layers import layernorm as sgl_ln_rng
                     if hasattr(sgl_ln_rng, "RMSNorm") and sgl_ln_rng.RMSNorm not in rng_classes:
-                        # Only patch BaseFusedOp RMSNorm that accepts `z=None` (gated norm)
                         if "z" in inspect.signature(sgl_ln_rng.RMSNorm.forward_cuda).parameters:
                             rng_classes.append(sgl_ln_rng.RMSNorm)
                 except Exception:
@@ -4769,26 +4986,28 @@ def install_sglang_qwen38_patch(
                     _orig_rng_cuda = rng_cls.forward_cuda if hasattr(rng_cls, "forward_cuda") else rng_cls.forward
 
                     def _make_fast_sgl_rng(_orig_fn):
-                        def _fast_sgl_rng(self, x: torch.Tensor, z: Optional[torch.Tensor] = None):
+                        def _fast_sgl_rng(self, x: torch.Tensor, z: Optional[torch.Tensor] = None, *args, **kwargs):
                             if (
-                                z is not None
+                                not args
+                                and not kwargs
+                                and z is not None
                                 and getattr(self, "bias", None) is None
-                                and getattr(self, "group_size", None) is None
+                                and getattr(self, "group_size", None) in (None, 128, -1)
                                 and getattr(self, "norm_before_gate", True) is True
                                 and getattr(self, "activation", "swish") in ("swish", "silu")
                                 and x.is_cuda
                                 and x.dtype == torch.bfloat16
                                 and z.dtype == torch.bfloat16
                                 and self.weight.dtype == torch.bfloat16
-                                and x.dim() == 2
-                                and x.size(1) == 128
-                                and x.size(0) > 0
-                                and x.size(0) % 48 == 0
-                                and _tok_ok(x.size(0) // 48)
+                                and self.weight.numel() == 128
+                                and x.numel() > 0
+                                and x.numel() % 6144 == 0
+                                and (x.shape[-1] == 128 or x.shape[-1] == 6144)
+                                and _tok_ok(x.numel() // 6144)
                                 and x.is_contiguous()
                                 and z.numel() == x.numel()
                             ):
-                                n_tok = x.size(0) // 48
+                                n_tok = x.numel() // 6144
                                 z_view = None
                                 if z.is_contiguous():
                                     z_view = z.view(n_tok, 6144)
@@ -4797,9 +5016,23 @@ def install_sglang_qwen38_patch(
                                     and z.shape == (n_tok, 48, 128)
                                     and z.stride(1) == 128
                                     and z.stride(2) == 1
+                                    and (z.stride(0) % 4 == 0)
                                 ):
                                     z_view = z
-                                elif z.dim() == 2 and z.shape == (n_tok, 6144) and z.stride(1) == 1:
+                                elif (
+                                    z.dim() == 4
+                                    and z.shape == (1, n_tok, 48, 128)
+                                    and z.stride(2) == 128
+                                    and z.stride(3) == 1
+                                    and (z.stride(1) % 4 == 0)
+                                ):
+                                    z_view = z.squeeze(0)
+                                elif (
+                                    z.dim() == 2
+                                    and z.shape == (n_tok, 6144)
+                                    and z.stride(1) == 1
+                                    and (z.stride(0) % 4 == 0)
+                                ):
                                     z_view = z
                                 if z_view is not None:
                                     _record_stat("rmsnorm_gated_silu")
@@ -4807,7 +5040,9 @@ def install_sglang_qwen38_patch(
                                     out = torch.empty_like(x)
                                     _op_rmsnorm_gated_inplace(x, self.weight.data, z_view, out, eps)
                                     return out
-                            return _orig_fn(self, x, z=z)
+                            if z is None and not args and not kwargs:
+                                return _orig_fn(self, x)
+                            return _orig_fn(self, x, z, *args, **kwargs)
 
                         return _fast_sgl_rng
 
@@ -5090,7 +5325,6 @@ def install_sglang_qwen38_patch(
                             and x.is_cuda
                             and x.dtype == torch.bfloat16
                             and x.shape[-1] == 5120
-                            and ((x.numel() <= 32 * 5120) or torch.compiler.is_compiling())
                             and x.is_contiguous()
                         ):
                             gu_layer = getattr(self, "gate_up_proj", None)
@@ -5113,8 +5347,11 @@ def install_sglang_qwen38_patch(
                                 and type(getattr(gu_layer, "quant_method", None)).__name__ == "UnquantizedLinearMethod"
                                 and type(getattr(dn_layer, "quant_method", None)).__name__ == "UnquantizedLinearMethod"
                             ):
-                                out_2d = _op_theoric_mlp(x.view(-1, 5120), w_gu, w_dn)
-                                return out_2d.view_as(x)
+                                _maybe_prewarm_shape_py(w_gu)
+                                _maybe_prewarm_shape_py(w_dn)
+                                if (x.numel() <= 32 * 5120) or torch.compiler.is_compiling():
+                                    out_2d = _op_theoric_mlp(x.view(-1, 5120), w_gu, w_dn)
+                                    return out_2d.view_as(x)
                         return _orig(self, x, *args, **kwargs)
 
                     return _fast_sgl_mlp
@@ -5169,11 +5406,12 @@ def install_sglang_qwen38_patch(
                                 and w.dim() == 2
                                 and tuple(w.shape) in _QWEN38_LINEAR_SHAPES
                                 and x.shape[-1] == w.shape[1]
-                                and ((x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling())
                                 and w.is_contiguous()
                             ):
-                                out_2d = _op_theoric_linear(x.view(-1, w.shape[1]), w)
-                                return out_2d.view(*x.shape[:-1], w.shape[0])
+                                _maybe_prewarm_shape_py(w)
+                                if (x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling():
+                                    out_2d = _op_theoric_linear(x.view(-1, w.shape[1]), w)
+                                    return out_2d.view(*x.shape[:-1], w.shape[0])
                         return _orig(self, layer, x, bias)
 
                     return _fast_sgl_apply
@@ -5208,15 +5446,16 @@ def install_sglang_qwen38_patch(
                                     and w.dim() == 2
                                     and tuple(w.shape) in _QWEN38_LINEAR_SHAPES
                                     and x.shape[-1] == w.shape[1]
-                                    and ((x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling())
                                     and addend.numel() == (x.numel() // w.shape[1]) * w.shape[0]
                                     and w.is_contiguous()
                                 ):
-                                    m_rows = x.numel() // w.shape[1]
-                                    out_2d = _op_theoric_linear_addend(
-                                        x.view(m_rows, w.shape[1]), w, addend.view(m_rows, w.shape[0])
-                                    )
-                                    return out_2d.view_as(addend)
+                                    _maybe_prewarm_shape_py(w)
+                                    if (x.numel() <= 32 * w.shape[1]) or torch.compiler.is_compiling():
+                                        m_rows = x.numel() // w.shape[1]
+                                        out_2d = _op_theoric_linear_addend(
+                                            x.view(m_rows, w.shape[1]), w, addend.view(m_rows, w.shape[0])
+                                        )
+                                        return out_2d.view_as(addend)
                             return _orig_add(self, layer, x, addend, bias)
 
                         return _fast_sgl_apply_add
@@ -5290,25 +5529,26 @@ def install_sglang_qwen38_patch(
                             and weight.dim() == 2
                             and tuple(weight.shape) in _QWEN38_LINEAR_SHAPES
                             and x.shape[-1] == weight.shape[1]
-                            and ((x.numel() <= 32 * weight.shape[1]) or torch.compiler.is_compiling())
                             and x.is_contiguous()
                             and weight.is_contiguous()
                         ):
-                            m_rows = x.numel() // weight.shape[1]
-                            if (
-                                addend is not None
-                                and isinstance(addend, torch.Tensor)
-                                and addend.dtype == torch.bfloat16
-                                and addend.is_contiguous()
-                                and addend.numel() == m_rows * weight.shape[0]
-                            ):
-                                out_2d = _op_theoric_linear_addend(
-                                    x.view(m_rows, weight.shape[1]), weight, addend.view(m_rows, weight.shape[0])
-                                )
-                                return out_2d.view_as(addend)
-                            if addend is None:
-                                out_2d = _op_theoric_linear(x.view(m_rows, weight.shape[1]), weight)
-                                return out_2d.view(*x.shape[:-1], weight.shape[0])
+                            _maybe_prewarm_shape_py(weight)
+                            if (x.numel() <= 32 * weight.shape[1]) or torch.compiler.is_compiling():
+                                m_rows = x.numel() // weight.shape[1]
+                                if (
+                                    addend is not None
+                                    and isinstance(addend, torch.Tensor)
+                                    and addend.dtype == torch.bfloat16
+                                    and addend.is_contiguous()
+                                    and addend.numel() == m_rows * weight.shape[0]
+                                ):
+                                    out_2d = _op_theoric_linear_addend(
+                                        x.view(m_rows, weight.shape[1]), weight, addend.view(m_rows, weight.shape[0])
+                                    )
+                                    return out_2d.view_as(addend)
+                                if addend is None:
+                                    out_2d = _op_theoric_linear(x.view(m_rows, weight.shape[1]), weight)
+                                    return out_2d.view(*x.shape[:-1], weight.shape[0])
                         return _orig_bf16_disp(x, weight, bias, addend=addend)
 
                     sgl_unq._bf16_gemm_dispatch_impl = _fast_bf16_disp
@@ -5341,7 +5581,6 @@ def install_sglang_qwen38_patch(
                             and isinstance(hidden_states, torch.Tensor)
                             and hidden_states.is_cuda
                             and hidden_states.ndim == 2
-                            and ((hidden_states.shape[0] <= 32) or torch.compiler.is_compiling())
                             and hidden_states.dtype == torch.bfloat16
                             and hidden_states.is_contiguous()
                         ):
@@ -5353,15 +5592,17 @@ def install_sglang_qwen38_patch(
                                 and hidden_states.shape[1] == 5120
                                 and w_lm.is_contiguous()
                             ):
-                                if (
-                                    out is not None
-                                    and out.dtype == torch.bfloat16
-                                    and out.is_contiguous()
-                                    and out.shape == (hidden_states.shape[0], 248320)
-                                ):
-                                    _op_theoric_linear_into(hidden_states, w_lm, out)
-                                    return out
-                                return _op_theoric_linear(hidden_states, w_lm)
+                                _maybe_prewarm_shape_py(w_lm)
+                                if (hidden_states.shape[0] <= 32) or torch.compiler.is_compiling():
+                                    if (
+                                        out is not None
+                                        and out.dtype == torch.bfloat16
+                                        and out.is_contiguous()
+                                        and out.shape == (hidden_states.shape[0], 248320)
+                                    ):
+                                        _op_theoric_linear_into(hidden_states, w_lm, out)
+                                        return out
+                                    return _op_theoric_linear(hidden_states, w_lm)
                         return _orig_comp_lm(self, hidden_states, lm_head, embedding_bias, out=out)
 
                     sgl_lp.LogitsProcessor._compute_lm_head = _fast_comp_lm

@@ -6,39 +6,39 @@
 
 ## End-to-end throughput
 
-These v0.5.0 measurements use the full 64-layer BF16 checkpoint on a single H200. We measured vLLM 0.35.0 and SGLang 1.0.0 separately with decode CUDA Graphs. Each engine uses its own stock run as the baseline. Throughput includes prompt processing. Decode latency estimates the incremental cost of one additional generation step.
+These v0.6.0 measurements use the full 64-layer BF16 checkpoint on a single H200. We measured vLLM 0.35.0 and SGLang 1.0.0 separately with decode CUDA Graphs. Each engine uses its own stock run as the baseline. Throughput includes prompt processing. Decode latency estimates the incremental cost of one additional generation step.
 
 Run [modal_e2e_ab.py](../modal_e2e_ab.py) with the desired framework to repeat the test. The [measurement notes](methodology.md#full-model) describe prompt caching, warmups and trial counts.
 
 | Engine | Batch | Stock tok/s | Theoric tok/s | Gain | Step time (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| vLLM | 1 | 68.91 | 74.47 | **+8.07%** | 14.458 → 13.357 |
-| vLLM | 2 | 135.22 | 140.66 | **+4.02%** | 14.619 → 14.031 |
-| vLLM | 4 | 265.65 | 280.53 | **+5.60%** | 14.884 → 14.072 |
-| vLLM | 8 | 513.22 | 539.97 | **+5.21%** | 15.416 → 14.630 |
-| vLLM | 16 | 965.88 | 999.20 | **+3.45%** | 16.141 → 15.582 |
-| SGLang | 1 | 69.54 | 74.08 | **+6.53%** | 14.052 → 13.171 |
-| SGLang | 2 | 134.05 | 139.56 | **+4.11%** | 14.212 → 13.639 |
-| SGLang | 4 | 263.24 | 276.64 | **+5.09%** | 14.493 → 13.819 |
-| SGLang | 8 | 503.06 | 533.28 | **+6.01%** | 15.236 → 14.351 |
-| SGLang | 16 | 925.85 | 966.93 | **+4.44%** | 15.938 → 15.209 |
+| vLLM | 1 | 68.98 | 74.22 | **+7.60%** | 14.439 → 13.408 |
+| vLLM | 2 | 135.39 | 139.85 | **+3.29%** | 14.600 → 14.137 |
+| vLLM | 4 | 265.69 | 279.67 | **+5.26%** | 14.895 → 14.122 |
+| vLLM | 8 | 512.99 | 537.88 | **+4.85%** | 15.413 → 14.692 |
+| vLLM | 16 | 969.98 | 1001.03 | **+3.20%** | 16.053 → 15.542 |
+| SGLang | 1 | 67.96 | 72.95 | **+7.34%** | 14.376 → 13.378 |
+| SGLang | 2 | 130.84 | 136.07 | **+4.00%** | 14.556 → 14.004 |
+| SGLang | 4 | 257.50 | 272.63 | **+5.88%** | 14.836 → 13.998 |
+| SGLang | 8 | 491.57 | 523.55 | **+6.51%** | 15.569 → 14.592 |
+| SGLang | 16 | 904.30 | 955.76 | **+5.69%** | 16.276 → 15.377 |
 
 ## Time to first token
 
 The full-model test generates one token from each uncached prompt. Lower latency is better. The final column is the change in prompt tokens processed per second. Each row measures the entire batch.
 
-**v0.5.0 on H200.** Results vary by prompt length. At 512 tokens, SGLang took 7.53 ms longer with the patch. At 2,048 tokens, both engines improved. The 44× convolution result below covers just one operation in this workload.
+**v0.6.0 on H200.** With 2D/3D/4D `RMSNormGated` prefill/decode patching enabled in SGLang (`6,784` calls), every SGLang prompt length improved (`+3.94%` at 512 tokens). At 2,048+ tokens in vLLM (`N=4096` and `B=4, N=2048`), both engines improved.
 
 | Engine | Batch | Tokens per prompt | Stock ms | Theoric ms | Throughput change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| vLLM | 1 | 512 | 60.91 | 61.06 | -0.24% |
-| vLLM | 1 | 2,048 | 169.86 | 167.30 | +1.53% |
-| vLLM | 1 | 4,096 | 333.66 | 329.23 | +1.34% |
-| vLLM | 4 | 2,048 | 651.34 | 645.77 | +0.86% |
-| SGLang | 1 | 512 | 95.51 | 103.04 | -7.31% |
-| SGLang | 1 | 2,048 | 169.04 | 167.55 | +0.89% |
-| SGLang | 1 | 4,096 | 333.20 | 337.41 | -1.25% |
-| SGLang | 4 | 2,048 | 653.03 | 652.51 | +0.08% |
+| vLLM | 1 | 512 | 60.85 | 63.08 | -3.54% |
+| vLLM | 1 | 2,048 | 169.94 | 171.44 | -0.87% |
+| vLLM | 1 | 4,096 | 335.87 | 333.63 | +0.67% |
+| vLLM | 4 | 2,048 | 657.42 | 651.25 | +0.95% |
+| SGLang | 1 | 512 | 103.56 | 99.63 | +3.94% |
+| SGLang | 1 | 2,048 | 170.04 | 169.80 | +0.14% |
+| SGLang | 1 | 4,096 | 339.78 | 337.46 | +0.69% |
+| SGLang | 4 | 2,048 | 659.13 | 655.29 | +0.58% |
 
 <details>
 <summary>Earlier v0.4.0 prefill run on H200</summary>

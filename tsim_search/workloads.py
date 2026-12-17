@@ -1,5 +1,5 @@
 """Authoritative Qwen/Qwen3.8-27B kernel-family catalog derived directly from
-`theoric_qwen38/csrc/qwen38_27b_kernels.cu` (`48` `extern "C" __global__` entrypoints)
+`theoric_qwen38/csrc/qwen38_27b_kernels.cu` (`50` `extern "C" __global__` entrypoints)
 and `theoric_qwen38/ext.py` dispatch rules.
 
 Every family record documents all 12 reproducibility elements:
@@ -20,10 +20,10 @@ from __future__ import annotations
 
 from typing import Any
 
-# Complete 48-entrypoint inventory grouped by family (`matrix`, `non_gemm`, `full_attn`, `prefill`)
+# Complete 50-entrypoint inventory grouped by family (`matrix`, `non_gemm`, `full_attn`, `prefill`)
 WORKLOAD_CATALOG: dict[str, dict[str, Any]] = {
     # =========================================================================
-    # A. Matrix & Weight-Streaming Decode Kernels (v0.5.0, 11 CUDA entrypoints)
+    # A. Matrix & Weight-Streaming Decode Kernels (v0.6.0, 13 CUDA entrypoints)
     # =========================================================================
     "gemv_l1_m1": {
         "group": "matrix",
@@ -41,7 +41,7 @@ WORKLOAD_CATALOG: dict[str, dict[str, Any]] = {
         "diagnostics_watch": "long_scoreboard (HBM3e weight streaming), achieved_occupancy, registers_per_thread (0 spills)",
         "ranking_rule": "Minimize cold_l2 predicted_us subject to allclose pass and zero NaNs in poisoned Y",
         "hw_measurements": "H200 CUPTI B=1: mlp_down 54.46->47.04 us (1.16x); gdn_in_proj 55.46->44.67 us (1.24x); 100% bit-exact SHA-256 vs TSim",
-        "dispatch_decision": "M=1: qwen38_gemv_l1_m1_b128 for mlp_down (5120x17408) & gdn_in_proj (16480x5120); w4r1_m1 for out_proj & attn_qkv",
+        "dispatch_decision": "M=1: qwen38_gemv_l1_m1_b128 for mlp_down (5120x17408); w4r1_m1 for gdn_in_proj (16480x5120), out_proj & attn_qkv",
     },
     "gemv_l1_w4r1": {
         "group": "matrix",
@@ -71,13 +71,13 @@ WORKLOAD_CATALOG: dict[str, dict[str, Any]] = {
         "baseline": "Stock cuBLASLt BF16 skinny GEMM",
         "oracle": "oracles.oracle_linear_bf16",
         "input_gen": "det_uniform_bf16 X, W, RES; Y poisoned with BF16 qNaN; semaphores zero-initialized and checked self-reset",
-        "search_params": "cpasync_hmma_m16_bn32_b128 (ns in {1,4}, 4-stage cp.async.cg + HMMA.16816) vs cpasync_warpk4_m16_bn8_b128 (4-warp K-split)",
+        "search_params": "cpasync_hmma_m16_bn32_b128 (ns in {1,4}), cpasync_v6_hmma_m16_bn32_b128 (ns=4, release/acquire split-K), cpasync_warpk4_m16_bn8_b128",
         "atol": 0.05,
         "rtol": 0.04,
         "diagnostics_watch": "cp_async_wait, tensor_pipe, long_scoreboard, split-K semaphore serialization",
         "ranking_rule": "Minimize cold_l2 predicted_us subject to allclose pass and semaphore self-reset",
-        "hw_measurements": "H200 CUPTI B=4..16: mlp_down 55.04-57.79->53.09-54.46 us (1.04-1.06x); 100% bit-exact SHA-256 on linear HMMA",
-        "dispatch_decision": "mlp_down M=2..16: cpasync_hmma_m16_bn32_b128 (ns=4); out_proj_6144 M=2: cpasync_warpk4_m16_bn8_b128; M>=3 out_proj/attn_qkv/M>=17: cuBLASLt fallback",
+        "hw_measurements": "H200 CUPTI B=2..16: mlp_down 55.04-57.79->53.09-54.21 us (1.04-1.08x); 100% bit-exact SHA-256 on linear HMMA",
+        "dispatch_decision": "mlp_down M=2 (no-res): cpasync_v6_hmma_m16_bn32_b128 (ns=4); M=2 (+res) & M=3..16: cpasync_hmma_m16_bn32_b128 (ns=4); out_proj_6144 M=2: cpasync_warpk4_m16_bn8_b128; other M>=3: Cold-L2 auto-tuned cuBLASLt",
     },
     "mlp_gate_up_swiglu_decode": {
         "group": "matrix",
@@ -101,19 +101,19 @@ WORKLOAD_CATALOG: dict[str, dict[str, Any]] = {
         "group": "matrix",
         "phase": "decode",
         "calls_per_step": 64,
-        "production_shapes": "Paired Gate+Up+SwiGLU [B, 5120]x[34816, 5120]^T -> [B, 17408] (G=396 for B=2..4, G=264 for B=5..16)",
-        "tsim_proxy_shape": "M in {2,4,8,15,16}, N_half=640, K=1024 across G in {7, 10, 53} (all 3 Stream-K boundary regimes)",
+        "production_shapes": "Paired Gate+Up+SwiGLU [B, 5120]x[34816, 5120]^T -> [B, 17408] (G=396 for B=2..4, G=264 for B=5..12, 1-launch SK1K G=544 for B=13..16)",
+        "tsim_proxy_shape": "M in {2,4,8,15,16}, N_half=640, K=1024 across G in {7, 10, 53} + 1-launch SK1K",
         "supported_batches": [2, 4, 8, 15, 16],
         "baseline": "Stock cuBLASLt + silu_and_mul (and v0.4.0 cpasync_m16_bn16_b64)",
         "oracle": "oracles.oracle_mlp_gate_up_swiglu_bf16",
         "input_gen": "det_uniform_bf16 X, W; Y poisoned with BF16 qNaN (0x7FC0) AND SK_PART poisoned with FP32 qNaN (0x7FC00000) to prove zero stale reads & zero cudaMemsetAsync",
-        "search_params": "2-launch Persistent Zero-Fence Stream-K (main + O(1) L2 boundary fixup) sweeping G across {7, 10, 53} (proxy) / {264, 396} (H200 2x/3x 132 SMs)",
+        "search_params": "2-launch Persistent Zero-Fence Stream-K (G in {264, 396} + fixup) vs 1-launch fence_acq_rel_gpu SK1K (qwen38_sk1k_mlp_gate_up_swiglu_m16_bn32_b128, G=544)",
         "atol": 0.05,
         "rtol": 0.04,
-        "diagnostics_watch": "long_scoreboard, cp_async_wait, fixup_us overhead (<1 us), 132-SM wave balance",
-        "ranking_rule": "Minimize (main_us + fixup_us) subject to allclose(0.05, 0.04) pass and zero NaNs despite qNaN-poisoned SK_PART",
-        "hw_measurements": "H200 CUPTI B=2..16: 100.39-101.47->95.39-97.86 us (1.04-1.05x); Spearman rho=1.000 across G regimes (MAPE 6.1%); tolerance-verified (7/7 <=1 ULP)",
-        "dispatch_decision": "M in [2,4]: Stream-K G=396 + fixup; M in [5,16]: Stream-K G=264 + fixup; M in [17,32]: tuned cuBLASLt + sliced_swiglu; M>32: cuBLAS + sliced_swiglu_prefill",
+        "diagnostics_watch": "long_scoreboard, cp_async_wait, fixup_us overhead (<1 us; eliminated in 1-launch SK1K), 132-SM wave balance",
+        "ranking_rule": "Minimize total launch latency subject to allclose(0.05, 0.04) pass and zero NaNs despite qNaN-poisoned SK_PART",
+        "hw_measurements": "H200 CUPTI B=2..16: 100.39-101.47->95.39-97.18 us (1.04-1.05x, 1-launch SK1K G=544 wins B=16 and saves 64 fixup launches/step); Spearman rho=1.000",
+        "dispatch_decision": "M in [2,4]: Stream-K G=396 + fixup; M in [5,12]: Stream-K G=264 + fixup; M in [13,16]: 1-launch sk1k_mlp_gate_up_swiglu (G=544); M in [17,32]: Cold-L2 cuBLASLt + sliced_swiglu; M>32: cuBLAS + sliced_swiglu_prefill",
     },
     # =========================================================================
     # B. Non-GEMM Decode Kernels (v0.2.0 / v0.3.0, 33 CUDA entrypoints)
@@ -419,8 +419,8 @@ PRODUCTION_MATRIX_DISPATCH: list[dict[str, Any]] = [
         "calls_per_step": 64,
         "B=1": "qwen38_mlp_gate_up_swiglu_l1_m1_b128 (grid=4352)",
         "B=2..4": "qwen38_streamk_mlp_gate_up_swiglu_m16_bn32_b128 (G=396) + fixup",
-        "B=5..16": "qwen38_streamk_mlp_gate_up_swiglu_m16_bn32_b128 (G=264) + fixup",
-        "B=17..32": "Auto-tuned cuBLASLt + qwen38_swiglu_2d_g17_b128_v1",
+        "B=5..16": "B=5..12: streamk (G=264) + fixup; B=13..16: 1-launch qwen38_sk1k_mlp_gate_up_swiglu_m16_bn32_b128 (G=544)",
+        "B=17..32": "Cold-L2 auto-tuned cuBLASLt + qwen38_swiglu_2d_g17_b128_v1 (persistent workspace)",
         "prefill_B>32": "cuBLAS (at::matmul_out) + qwen38_swiglu_2d_prefill_b128",
     },
     {
@@ -428,19 +428,19 @@ PRODUCTION_MATRIX_DISPATCH: list[dict[str, Any]] = [
         "shape": "[B, 17408] x [5120, 17408]^T -> [B, 5120]",
         "calls_per_step": 64,
         "B=1": "qwen38_gemv_l1_m1_b128 (grid=1280, ns=1)",
-        "B=2..4": "qwen38_cpasync_hmma_m16_bn32_b128 (grid=[160,4], ns=4)",
+        "B=2..4": "B=2 (no-res): cpasync_v6_hmma_m16_bn32 (ns=4); B=2 (+res) & B=3..4: cpasync_hmma_m16_bn32 (ns=4)",
         "B=5..16": "qwen38_cpasync_hmma_m16_bn32_b128 (grid=[160,4], ns=4)",
-        "B=17..32": "cuBLAS fallback (at::matmul_out / addmm_out)",
+        "B=17..32": "Cold-L2 auto-tuned cuBLASLt (with 1-launch beta=1 residual epilogue)",
         "prefill_B>32": "cuBLAS fallback (at::matmul_out)",
     },
     {
         "workload": "gdn_in_proj (merged QKVZ+BA)",
         "shape": "[B, 5120] x [16480, 5120]^T (or [16384, 5120])",
         "calls_per_step": 48,
-        "B=1": "qwen38_gemv_l1_m1_b128 (grid=4120, ns=1)",
-        "B=2..4": "B=2: qwen38_gemv_l1_m4_b128 (grid=4120); B=3..4: Auto-tuned cuBLASLt",
-        "B=5..16": "Auto-tuned cuBLASLt (heuristic cache, merged 16480 weight)",
-        "B=17..32": "Auto-tuned cuBLASLt (heuristic cache)",
+        "B=1": "qwen38_gemv_l1_w4r1_m1_b128 (grid=16480, 4 warps/row)",
+        "B=2..4": "B=2: qwen38_gemv_l1_m4_b128 (grid=4120); B=3..4: Cold-L2 auto-tuned cuBLASLt",
+        "B=5..16": "Cold-L2 auto-tuned cuBLASLt (32-heuristic cache, merged 16480 weight)",
+        "B=17..32": "Cold-L2 auto-tuned cuBLASLt (32-heuristic cache)",
         "prefill_B>32": "cuBLAS fallback (at::matmul_out)",
     },
     {

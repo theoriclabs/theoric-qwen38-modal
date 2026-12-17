@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Turnkey OpenAI-Compatible Modal Endpoint for `Qwen/Qwen3.8-27B` with Theoric CUDA Kernels (`v0.5.1`).
+"""Turnkey OpenAI-Compatible Modal Endpoint for `Qwen/Qwen3.8-27B` with Theoric CUDA Kernels (`v0.6.0`).
 
 Shows the zero-code 3-line Modal Image integration (`pip install` + `theoric-qwen38-precompile`
 + `THEORIC_QWEN38_PATCH=1`): `vllm serve` automatically loads the prebuilt `sm_90a`/`sm_100a`
-extension in ~5 ms inside its GPU worker process and captures all 48 optimized CUDA kernels
-(including Persistent Zero-Fence Stream-K fused `MLP Gate+Up+SwiGLU`, `w4r1` L1 GEMV /
-`cp.async` HMMA linear projections, the 4-into-1 Gated DeltaNet super-kernel,
+extension in ~5 ms inside its GPU worker process and captures all 50 optimized CUDA kernels
+(including 1-launch `fence_acq_rel_gpu` SK1K & 2-launch Persistent Zero-Fence Stream-K fused
+`MLP Gate+Up+SwiGLU`, `w4r1` L1 GEMV / `cp.async` HMMA linear projections, Cold-L2 auto-tuned
+`cuBLASLt` `D = A*B + C` residual epilogues, the 4-into-1 Gated DeltaNet super-kernel,
 `qkv_rmsnorm_mrope_kvcache`, adaptive `paged_gqa_decode`, and zero-spill prefill kernels)
 into FULL CUDA graphs.
 

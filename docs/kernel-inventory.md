@@ -18,7 +18,7 @@ Matrix dimensions below are **output features × input features**. At batch 1, a
 | Attention or DeltaNet output | 5,120 × 6,144 | Project back to the residual width. |
 | Language model head | 248,320 × 5,120 | Retain library paths when they win the shape comparison. |
 
-For the fused MLP path, batch 1 uses `qwen38_mlp_gate_up_swiglu_l1_m1_b128`. For 2–16 rows, Stream-K divides the reduction work across blocks. A second kernel combines partial tiles at block boundaries. The main launch uses 396 blocks for up to four rows and 264 for the remaining eligible sizes.
+For the fused MLP path, batch 1 uses `qwen38_mlp_gate_up_swiglu_l1_m1_b128`. For 2–12 rows, two-launch Stream-K divides the reduction work across 396 blocks (2–4 rows) or 264 blocks (5–12 rows) and combines partial tiles at block boundaries in a lightweight second launch. For 13–16 rows, `qwen38_sk1k_mlp_gate_up_swiglu_m16_bn32_b128` (`544` blocks) fuses the boundary combine into a single launch using GPU-scope release/acquire fences (`fence_acq_rel_gpu`), saving 64 launches per decode step.
 
 ## Prefill and decode
 

@@ -11,7 +11,7 @@ theoric-qwen38-modal/
 ├── README.md                              # External engineer evaluation summary & verified H200 E2E results
 ├── AGENTS.md                              # This agent operating guide
 ├── docs/                                  # Detailed benchmarks, integration, inventory, correctness, methodology
-├── pyproject.toml                         # Package metadata (theoric-qwen38 v0.5.1)
+├── pyproject.toml                         # Package metadata (theoric-qwen38 v0.6.0)
 ├── modal_quickstart.py                    # Synthetic Modal H200/B200 microbenchmark (no 55.56 GB checkpoint)
 ├── modal_e2e_ab.py                        # Full 64-layer Qwen/Qwen3.8-27B vLLM + SGLang A/B benchmark
 ├── modal_serve.py                         # Turnkey OpenAI-compatible Modal vLLM server
@@ -20,7 +20,7 @@ theoric-qwen38-modal/
 │   ├── ext.py                             # PyTorch C++/CUDA bindings, shape dispatch, cuBLASLt cache, patchers
 │   ├── precompile.py                      # AOT sm_90a/sm_100a wheel/container precompiler
 │   ├── autoload.py                        # Lazy site-packages .pth hook for THEORIC_QWEN38_PATCH=1
-│   └── csrc/qwen38_27b_kernels.cu         # Authoritative 48 extern "C" __global__ CUDA kernels
+│   └── csrc/qwen38_27b_kernels.cu         # Authoritative 50 extern "C" __global__ CUDA kernels
 ├── tsim_search/
 │   ├── README.md                          # Full 21-family matrix, API contract, sim-to-silicon tables
 │   ├── discover_and_verify.py             # Main CLI: --replay-receipts, --list-workloads, --live, --candidate-cu
@@ -31,7 +31,8 @@ theoric-qwen38-modal/
 │   ├── experimental_pdl_demo.py           # Experimental PDL modeled-cycles & sync-check demo (disabled in prod)
 │   └── receipts/
 │       ├── tsim_sim_to_silicon_ledger.json # Sanitized TSim + H200/B200 receipts & aggregate stats
-│       └── e2e_h200_v050_ab.json           # Sanitized H200 v0.5.0 vLLM + SGLang E2E A/B receipt
+│       ├── e2e_h200_v060_ab.json           # Sanitized H200 v0.6.0 vLLM + SGLang E2E A/B receipt
+│       └── e2e_h200_v050_ab.json           # Archived H200 v0.5.0 E2E A/B receipt
 └── tests/
     └── test_tsim_search.py                # CPU-only regression test suite (zero GPU / zero API key)
 ```
@@ -165,7 +166,7 @@ Before promoting a TSim winner to production:
 
 1. Add the verified `extern "C" __global__` kernel to `theoric_qwen38/csrc/qwen38_27b_kernels.cu`.
 2. Add the forward declaration and shape/batch guard inside `theoric_qwen38/ext.py` (`dispatch_linear_decode_raw` for linear ops, `launch_theoric_mlp` for MLP, or the relevant `launch_*` wrapper). Keep stock fallbacks intact for all unsupported shapes/batches.
-3. Update `tsim_search/workloads.py` and `tsim_search/discover_and_verify.py` so `48/48` (or `N/N`) entrypoint coverage stays at 100%.
+3. Update `tsim_search/workloads.py` and `tsim_search/discover_and_verify.py` so `50/50` (or `N/N`) entrypoint coverage stays at 100%.
 4. Run `python3 -m unittest discover -s tests` (verifies entrypoint coverage, oracles, manifests, and zero local paths/secrets).
 5. Precompile on target GPUs (`theoric-qwen38-precompile --arch sm_90a,sm_100a`) and confirm 0 spills.
 

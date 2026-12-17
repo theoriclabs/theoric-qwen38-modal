@@ -1,8 +1,8 @@
-# TSim Zero-GPU Kernel Discovery, Verification & Autoresearch Recipe (`v0.5.1`)
+# TSim Zero-GPU Kernel Discovery, Verification & Autoresearch Recipe (`v0.6.0`)
 
 This directory is a self-contained, zero-GPU kernel optimization and verification suite for **`Qwen/Qwen3.8-27B`** built on **Theoric TSim** ([sim.theoric.com](https://sim.theoric.com) / `https://api.sim.theoric.com`).
 
-It covers **all 21 CUDA kernel families (`48/48` shipped `extern "C" __global__` CUDA entrypoints)** in [qwen38_27b_kernels.cu](../theoric_qwen38/csrc/qwen38_27b_kernels.cu) plus the shape-dependent `cuBLASLt` fallback in [ext.py](../theoric_qwen38/ext.py), using **Python 3.10+ standard library only** (zero PyTorch, zero local CUDA toolkit, zero GPU, zero model checkpoint required).
+It covers **all 21 CUDA kernel families (`50/50` shipped `extern "C" __global__` CUDA entrypoints)** in [qwen38_27b_kernels.cu](../theoric_qwen38/csrc/qwen38_27b_kernels.cu) plus the shape-dependent Cold-L2 auto-tuned `cuBLASLt` fallback in [ext.py](../theoric_qwen38/ext.py), using **Python 3.10+ standard library only** (zero PyTorch, zero local CUDA toolkit, zero GPU, zero model checkpoint required).
 
 ## Directory Layout
 
@@ -15,7 +15,8 @@ It covers **all 21 CUDA kernel families (`48/48` shipped `extern "C" __global__`
 | [agent_opt_example.py](agent_opt_example.py) | Self-contained 4-variant B=1 BF16 GEMV optimization loop demonstrating baseline timing, buggy-kernel rejection, `long_scoreboard` stall reduction, winner selection (`w4r1`), and H200 silicon transfer comparison. |
 | [experimental_pdl_demo.py](experimental_pdl_demo.py) | Clearly labeled experimental research note & illustrative demo for Programmatic Dependent Launch (PDL) modeled cycles and missing-`griddepcontrol.wait` detection (**disabled in production**). |
 | [receipts/tsim_sim_to_silicon_ledger.json](receipts/tsim_sim_to_silicon_ledger.json) | Sanitized, receipt-derived simulator-to-silicon ledger covering Tier 1/2 non-GEMM, Full-Attention, GEMM v1, GEMM v2 (`v0.5.0`), Prefill H200/B200 quickstart, E2E H200 A/B, and experimental V5/PDL notes. |
-| [receipts/e2e_h200_v050_ab.json](receipts/e2e_h200_v050_ab.json) | Complete sanitized physical H200 `v0.5.0` end-to-end A/B benchmark receipt (`vLLM 0.35.0` & `SGLang 1.0.0`, `B in {1, 2, 4, 8, 16}`). |
+| [receipts/e2e_h200_v060_ab.json](receipts/e2e_h200_v060_ab.json) | Complete sanitized physical H200 `v0.6.0` end-to-end A/B benchmark receipt (`vLLM 0.35.0` & `SGLang 1.0.0`, `B in {1, 2, 4, 8, 16}`). |
+| [receipts/e2e_h200_v050_ab.json](receipts/e2e_h200_v050_ab.json) | Archived physical H200 `v0.5.0` end-to-end A/B benchmark receipt. |
 
 ---
 
@@ -35,7 +36,7 @@ python3 tsim_search/discover_and_verify.py --replay-receipts --family matrix
 # Machine-readable aggregate statistics (numerical vs timing vs ranking accuracy)
 python3 tsim_search/discover_and_verify.py --replay-receipts --json
 
-# Inspect all 21 CUDA kernel families & 48 shipped CUDA entrypoints
+# Inspect all 21 CUDA kernel families & 50 shipped CUDA entrypoints
 python3 tsim_search/discover_and_verify.py --list-workloads
 ```
 
@@ -87,7 +88,7 @@ python3 tsim_search/discover_and_verify.py --live \
 - Output buffers (`Y`, `SK_PART`) are initialized with IEEE-754 quiet NaNs (`0x7FC0` BF16 / `0x7FC00000` FP32) before launch so uninitialized writes or stale-workspace reads immediately fail `allclose`.
 - Transient `429` / `502` / `503` responses are retried with exponential backoff + `Retry-After` handling; `4xx` responses surface RFC 9457 `title` / `detail` / `error_code` diagnostics.
 
-> **Live SASS decoder note (`qkv_rmsnorm_mrope_kvcache`):** 45/48 shipped entrypoints pass live `verify_and_time` directly against `qwen38_27b_kernels.cu` on CUDA 13 (`sm_90a` & `sm_100a`). The 3 `qwen38_qkv_mrope_kvcache_flex_*` entrypoints compile under CUDA 13 `nvcc` to a double-predicated early exit (`@!P1 EXIT P0` from `if (k_slot < 0 && k_out_ptr == nullptr) return;`), which is not yet matched in the current SASS `EXIT` decoder table. `discover_and_verify.py` reports that status cleanly rather than crashing; the fixed-ABI `qwen38_qkv_mrope_kvcache_*` variants are archived 44/44 bit-exact in `tsim_sim_to_silicon_ledger.json`, and the `flex` variants are verified on physical H200 and B200 hardware.
+> **Live SASS decoder note (`qkv_rmsnorm_mrope_kvcache`):** 47/50 shipped entrypoints pass live `verify_and_time` directly against `qwen38_27b_kernels.cu` on CUDA 13 (`sm_90a` & `sm_100a`). The 3 `qwen38_qkv_mrope_kvcache_flex_*` entrypoints compile under CUDA 13 `nvcc` to a double-predicated early exit (`@!P1 EXIT P0` from `if (k_slot < 0 && k_out_ptr == nullptr) return;`), which is not yet matched in the current SASS `EXIT` decoder table. `discover_and_verify.py` reports that status cleanly rather than crashing; the fixed-ABI `qwen38_qkv_mrope_kvcache_*` variants are archived 44/44 bit-exact in `tsim_sim_to_silicon_ledger.json`, and the `flex` variants are verified on physical H200 and B200 hardware.
 
 ---
 

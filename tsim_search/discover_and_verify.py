@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Zero-GPU TSim Kernel Discovery, Variant Ranking & Autoresearch Loop for `Qwen/Qwen3.8-27B` (`v0.5.1`).
+"""Zero-GPU TSim Kernel Discovery, Variant Ranking & Autoresearch Loop for `Qwen/Qwen3.8-27B` (`v0.6.0`).
 
 Reproduces the full zero-GPU TSim (`https://sim.theoric.com` / `https://api.sim.theoric.com`) workflow
-across all 21 `Qwen/Qwen3.8-27B` CUDA kernel families (`48/48` shipped `extern "C" __global__` CUDA entrypoints:
-v0.5.0 matrix-streaming GEMV / skinny HMMA / Persistent Zero-Fence Stream-K, non-GEMM decode, full-attention
+across all 21 `Qwen/Qwen3.8-27B` CUDA kernel families (`50/50` shipped `extern "C" __global__` CUDA entrypoints:
+v0.6.0 matrix-streaming GEMV / skinny HMMA / 1-launch SK1K & 2-launch Persistent Zero-Fence Stream-K, non-GEMM decode, full-attention
 cross-operator fusions, and v0.4.0 prefill) on calibrated NVIDIA Hopper H200 (`nvidia/h200_sxm`, `sm_90a`)
 and Blackwell B200 (`nvidia/b200_sxm`, `sm_100a`) virtual silicon — using Python stdlib only
 (`CUDA_VISIBLE_DEVICES=""`).
@@ -61,9 +61,9 @@ NVCC_FLAGS = ["-O3", "--ftz=true", "--prec-div=true", "--prec-sqrt=false"]
 
 CALLS_PER_STEP: dict[str, int] = {k: int(v["calls_per_step"]) for k, v in WORKLOAD_CATALOG.items()}
 
-# Complete 48-entrypoint candidate search space inside `theoric_qwen38/csrc/qwen38_27b_kernels.cu`
+# Complete 50-entrypoint candidate search space inside `theoric_qwen38/csrc/qwen38_27b_kernels.cu`
 CANDIDATE_VARIANTS: dict[str, list[dict[str, Any]]] = {
-    # --- A. Matrix & Weight-Streaming Decode (v0.5.0, 11 CUDA entrypoints) ---
+    # --- A. Matrix & Weight-Streaming Decode (v0.6.0, 13 CUDA entrypoints) ---
     "gemv_l1_m1": [
         {
             "entry": "qwen38_gemv_l1_m1_b128",
@@ -123,6 +123,15 @@ CANDIDATE_VARIANTS: dict[str, list[dict[str, Any]]] = {
         {
             "entry": "qwen38_cpasync_hmma_m16_bn32_b128",
             "label": "cpasync_hmma_m16_bn32_s4",
+            "abi": "splitk11",
+            "num_splits": 4,
+            "max_m": 16,
+            "block": [128, 1, 1],
+            "grid_fn": lambda _b, _l, n, _k: [n // 32, 4, 1],
+        },
+        {
+            "entry": "qwen38_cpasync_v6_hmma_m16_bn32_b128",
+            "label": "cpasync_v6_hmma_m16_bn32_s4",
             "abi": "splitk11",
             "num_splits": 4,
             "max_m": 16,
@@ -197,6 +206,14 @@ CANDIDATE_VARIANTS: dict[str, list[dict[str, Any]]] = {
             "grid_fn": lambda _b, _l, _n, _k: [53, 1, 1],
             "fixup_block": [128, 1, 1],
             "fixup_grid_fn": lambda _b, _l, n, _k: [n // 32, 1, 1],
+        },
+        {
+            "entry": "qwen38_sk1k_mlp_gate_up_swiglu_m16_bn32_b128",
+            "label": "sk1k_mlp_m16_bn32_1launch",
+            "kind": "sk1k_1launch",
+            "max_m": 16,
+            "block": [128, 1, 1],
+            "grid_fn": lambda _b, _l, n, _k: [max(1, n // 32), 1, 1],
         },
     ],
     # --- B. Non-GEMM Decode & Full-Attention Fusions (v0.2.0 / v0.3.0, 33 CUDA entrypoints) ---
@@ -382,9 +399,16 @@ def build_fixture(
             # Worst-case SK_PART capacity across G <= 64, poisoned with FP32 qNaN (0x7FC00000)
             max_g = 64
             sk_elems = 2 * max_g * M * 64
+            sem_elems = max(1, N_half // 32)
             buffers["SK_PART"] = stage(ref.make_qnan_fp32_bytes(sk_elems), "fp32", [sk_elems], "rw")
+            buffers["SEM"] = stage(bytes(4 * sem_elems), "int32", [sem_elems], "rw")
 
-            def args_fn(_v: dict[str, Any]) -> list[Any]:
+            def args_fn(v: dict[str, Any]) -> list[Any]:
+                if v.get("kind") == "sk1k_1launch":
+                    return [
+                        "buf:X", "buf:W", "buf:Y", "buf:SK_PART", "buf:SEM",
+                        {"u32": M}, {"u32": N_half}, {"u32": K},
+                    ]
                 return [
                     "buf:X", "buf:W", "buf:Y", "buf:SK_PART",
                     {"u32": M}, {"u32": N_half}, {"u32": K},
@@ -1024,9 +1048,10 @@ def print_replay_receipts(
     )
 
     if family in ("all", "matrix"):
-        e2e = ledger.get("e2e_h200_v050_ab") or {}
+        e2e_ver = "v0.6.0" if "e2e_h200_v060_ab" in ledger else "v0.5.0"
+        e2e = ledger.get("e2e_h200_v060_ab") or ledger.get("e2e_h200_v050_ab") or {}
         if e2e:
-            print("--- [ARCHIVED] Physical H200 64-Layer End-to-End Throughput (v0.5.0, BF16, TP=1, FULL CUDA Graphs) ---")
+            print(f"--- [ARCHIVED] Physical H200 64-Layer End-to-End Throughput ({e2e_ver}, BF16, TP=1, FULL CUDA Graphs) ---")
             print(f"{'Batch':<6} {'vLLM Stock':>11} {'vLLM Ours':>11} {'vLLM Gain':>10} {'SGL Stock':>11} {'SGL Ours':>11} {'SGL Gain':>10}")
             for b in ("1", "2", "4", "8", "16"):
                 vd = e2e["vllm"]["decode"][b]
@@ -1036,7 +1061,7 @@ def print_replay_receipts(
                     f"{sd['stock_e2e_tok_s']:>11.2f} {sd['e2e_tok_s']:>11.2f} {sd['e2e_gain_pct']:>+9.2f}%"
                 )
             print(
-                f"  Greedy parity (v0.5.0, GEMM=1): vLLM 128-tok={e2e['vllm']['exact_128_matches']} "
+                f"  Greedy parity ({e2e_ver}, GEMM=1): vLLM 128-tok={e2e['vllm']['exact_128_matches']} "
                 f"(GEMM=0: {e2e['vllm']['non_gemm_only_baseline']['exact_128_matches']}), "
                 f"SGLang 128-tok={e2e['sglang']['exact_128_matches']}; "
                 f"2048-tok prefill->32-tok decode: vLLM={e2e['vllm']['long_2048_match']}, SGLang={e2e['sglang']['long_2048_match']}\n"

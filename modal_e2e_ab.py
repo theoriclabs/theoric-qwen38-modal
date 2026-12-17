@@ -357,7 +357,7 @@ def ab_vllm() -> dict:
     ng_d = json.load(open("/tmp/theoric_nongemm.json"))
     full_d = json.load(open("/tmp/theoric.json"))
     ng_sum = _print_summary("vLLM 0.35.0 (Non-GEMM + Prefill Only, THEORIC_QWEN38_GEMM=0)", stock_d, ng_d)
-    full_sum = _print_summary("vLLM 0.35.0 (Full Matrix + Non-GEMM + Prefill v0.5.0)", stock_d, full_d)
+    full_sum = _print_summary("vLLM 0.35.0 (Full Matrix + Non-GEMM + Prefill v0.6.0)", stock_d, full_d)
     full_sum["non_gemm_only_baseline"] = ng_sum
     return full_sum
 

@@ -4912,3 +4912,525 @@ void qwen38_cpasync_warpk4_m16_bn8_b128(
         X_ptr, W_ptr, residual_ptr, Y_ptr, M, N, K, has_residual
     );
 }
+
+// ============================================================================
+// V5 / V5b (`v0.6.0`) Zero-Regret Single-Launch Warp-Decoupled Stream-K MLP
+// (`qwen38_sk1k_mlp_gate_up_swiglu_m16_bn32_b128`) & Fast Release-Acquire
+// Split-K (`qwen38_cpasync_v6_hmma_m16_bn32_b128`)
+// ============================================================================
+
+namespace theoric_qwen38_gemm_v3 {
+
+__device__ __forceinline__ void stg_rel_gpu_f2(float* p, float x, float y) {
+    asm volatile("st.global.release.gpu.v2.f32 [%0], {%1, %2};\n"
+                 :
+                 : "l"(p), "f"(x), "f"(y)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint32_t atom_add_rel_gpu_u32(uint32_t* p) {
+    uint32_t prev;
+    asm volatile("atom.global.release.gpu.add.u32 %0, [%1], 1;\n"
+                 : "=r"(prev)
+                 : "l"(p)
+                 : "memory");
+    return prev;
+}
+
+__device__ __forceinline__ void stg_rel_gpu_u32(uint32_t* p, uint32_t v) {
+    asm volatile("st.global.release.gpu.u32 [%0], %1;\n"
+                 :
+                 : "l"(p), "r"(v)
+                 : "memory");
+}
+
+__device__ __forceinline__ void fence_acq_rel_gpu() {
+    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+}
+
+template <int STAGES, int BM>
+struct __align__(128) Sk1kWdMlpPairSmem {
+    uint4 x[4][BM][8];
+    uint4 wg[4][STAGES][8][8];
+    uint4 wu[4][STAGES][8][8];
+    uint32_t is_last;
+};
+
+template <int STAGES, int M_TILES>
+__device__ __forceinline__ void sk1k_wd_mlp_gate_up_swiglu_bn32_impl(
+    const __nv_bfloat16* __restrict__ X_ptr,
+    const __nv_bfloat16* __restrict__ W_ptr,
+    __nv_bfloat16* __restrict__ Y_ptr,
+    float* __restrict__ sk_part_ptr,
+    uint32_t* __restrict__ semaphores_ptr,
+    uint32_t M,
+    uint32_t N_half,
+    uint32_t K
+) {
+    constexpr uint32_t THREADS = 128u;
+    constexpr uint32_t BM = 16u * M_TILES;
+    constexpr int PREFETCH = STAGES - 1;
+
+    __shared__ Sk1kWdMlpPairSmem<STAGES, BM> smem;
+
+    const uint32_t eff_m = (M < BM) ? M : BM;
+    const uint32_t num_pair_tiles = N_half >> 5;
+    const uint32_t num_k_tiles = K >> 6;
+    const uint32_t total_units = num_pair_tiles * num_k_tiles;
+    const uint32_t cta = blockIdx.x;
+    const uint32_t num_ctas = gridDim.x;
+    const size_t up_mat_offset = static_cast<size_t>(N_half) * K;
+
+    uint32_t u_start = 0u, u_end = 0u;
+    theoric_qwen38_gemm_v2::streamk_cta_range(total_units, num_ctas, cta, u_start, u_end);
+    if (u_start >= u_end) return;
+
+    for (uint32_t idx = threadIdx.x; idx < ((BM - eff_m) << 5); idx += THREADS) {
+        const uint32_t r = eff_m + (idx >> 5);
+        const uint32_t sub = (idx >> 3) & 3u;
+        const uint32_t col = idx & 7u;
+        smem.x[sub][r][col] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    const uint32_t first_nt_of_cta = u_start / num_k_tiles;
+    const uint32_t base_u = total_units / num_ctas;
+    const uint32_t rem_u = total_units - base_u * num_ctas;
+
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gid = lane >> 2;
+    const uint32_t t_in_g = lane & 3u;
+
+    const uint32_t w_r0 = lane >> 3;
+    const uint32_t w_r1 = w_r0 + 4u;
+    const uint32_t w_lcol = lane & 7u;
+    const uint32_t w_pcol0 = w_lcol ^ w_r0;
+    const uint32_t w_pcol1 = w_lcol ^ w_r1;
+
+    const uint32_t b_row_local = lane & 7u;
+    const uint32_t b_lcol_off = (lane >> 3) & 1u;
+    const uint32_t a_lcol_off = lane >> 4;
+    const uint32_t local_col = (warp_id << 3) + (t_in_g << 1);
+
+    uint32_t u_cur = u_start;
+    while (u_cur < u_end) {
+        const uint32_t nt = u_cur / num_k_tiles;
+        const uint32_t kt0 = u_cur - nt * num_k_tiles;
+        const uint32_t tile_u_end = (nt + 1u) * num_k_tiles;
+        const uint32_t seg_u_end = (u_end < tile_u_end) ? u_end : tile_u_end;
+        const uint32_t seg_k_tiles = seg_u_end - u_cur;
+        const uint32_t kt1 = kt0 + seg_k_tiles;
+        u_cur = seg_u_end;
+
+        const uint32_t tile_col0 = nt << 5;
+        const uint32_t warp_col0 = tile_col0 + (warp_id << 3);
+
+        auto issue_w_stage = [&](uint32_t stage, uint32_t abs_kt) __attribute__((always_inline)) {
+            const uint32_t k_col = abs_kt << 6;
+            const __nv_bfloat16* wg0 = W_ptr + static_cast<size_t>(warp_col0 + w_r0) * K + k_col + (w_lcol << 3);
+            const __nv_bfloat16* wg1 = W_ptr + static_cast<size_t>(warp_col0 + w_r1) * K + k_col + (w_lcol << 3);
+            theoric_qwen38_gemm::cp_async_cg_16(static_cast<uint32_t>(__cvta_generic_to_shared(&smem.wg[warp_id][stage][w_r0][w_pcol0])), wg0);
+            theoric_qwen38_gemm::cp_async_cg_16(static_cast<uint32_t>(__cvta_generic_to_shared(&smem.wg[warp_id][stage][w_r1][w_pcol1])), wg1);
+            theoric_qwen38_gemm::cp_async_cg_16(static_cast<uint32_t>(__cvta_generic_to_shared(&smem.wu[warp_id][stage][w_r0][w_pcol0])), wg0 + up_mat_offset);
+            theoric_qwen38_gemm::cp_async_cg_16(static_cast<uint32_t>(__cvta_generic_to_shared(&smem.wu[warp_id][stage][w_r1][w_pcol1])), wg1 + up_mat_offset);
+        };
+
+        float acc_g[M_TILES][4], acc_u[M_TILES][4];
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            acc_g[mt][0] = 0.f; acc_g[mt][1] = 0.f; acc_g[mt][2] = 0.f; acc_g[mt][3] = 0.f;
+            acc_u[mt][0] = 0.f; acc_u[mt][1] = 0.f; acc_u[mt][2] = 0.f; acc_u[mt][3] = 0.f;
+        }
+
+        #pragma unroll
+        for (uint32_t s = 0u; s < static_cast<uint32_t>(PREFETCH); ++s) {
+            if (s < seg_k_tiles) {
+                issue_w_stage(s, kt0 + s);
+            }
+            theoric_qwen38_gemm::cp_async_commit();
+        }
+
+        for (uint32_t chunk0 = 0u; chunk0 < seg_k_tiles; chunk0 += 4u) {
+            const uint32_t rem_k = seg_k_tiles - chunk0;
+            const uint32_t chunk_len = (rem_k < 4u) ? rem_k : 4u;
+            const uint32_t k_base = (kt0 + chunk0) << 6;
+
+            const uint32_t v32 = lane;
+            const uint32_t sub_x = v32 >> 3;
+            const uint32_t lcol_x = v32 & 7u;
+            if (sub_x < chunk_len) {
+                for (uint32_t r = warp_id; r < eff_m; r += 4u) {
+                    const size_t off = static_cast<size_t>(r) * K + k_base + (v32 << 3);
+                    smem.x[sub_x][r][lcol_x ^ (r & 7u)] = theoric_qwen38_gemm::ldg_nc_u4(X_ptr + off);
+                }
+            }
+            __syncthreads();
+
+            for (uint32_t sub = 0u; sub < chunk_len; ++sub) {
+                const uint32_t step = chunk0 + sub;
+                const uint32_t read_s = step % static_cast<uint32_t>(STAGES);
+                const uint32_t write_s = (step + static_cast<uint32_t>(PREFETCH)) % static_cast<uint32_t>(STAGES);
+
+                if (step + static_cast<uint32_t>(PREFETCH) < seg_k_tiles) {
+                    issue_w_stage(write_s, kt0 + step + static_cast<uint32_t>(PREFETCH));
+                }
+                theoric_qwen38_gemm::cp_async_commit();
+
+                theoric_qwen38_gemm::cp_async_wait_group<PREFETCH>();
+                __syncwarp();
+
+                #pragma unroll
+                for (uint32_t kk = 0u; kk < 4u; ++kk) {
+                    uint32_t gb0, gb1, ub0, ub1;
+                    const uint32_t b_pcol = ((kk << 1) + b_lcol_off) ^ b_row_local;
+                    theoric_qwen38_gemm::ldmatrix_x2_b16(gb0, gb1, static_cast<uint32_t>(__cvta_generic_to_shared(&smem.wg[warp_id][read_s][b_row_local][b_pcol])));
+                    theoric_qwen38_gemm::ldmatrix_x2_b16(ub0, ub1, static_cast<uint32_t>(__cvta_generic_to_shared(&smem.wu[warp_id][read_s][b_row_local][b_pcol])));
+
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        uint32_t a0, a1, a2, a3;
+                        const uint32_t a_row = static_cast<uint32_t>(mt) * 16u + (lane & 15u);
+                        const uint32_t a_pcol = ((kk << 1) + a_lcol_off) ^ (a_row & 7u);
+                        theoric_qwen38_gemm::ldmatrix_x4_b16(a0, a1, a2, a3, static_cast<uint32_t>(__cvta_generic_to_shared(&smem.x[sub][a_row][a_pcol])));
+                        theoric_qwen38_gemm::hmma_m16n8k16_bf16(acc_g[mt], a0, a1, a2, a3, gb0, gb1);
+                        theoric_qwen38_gemm::hmma_m16n8k16_bf16(acc_u[mt], a0, a1, a2, a3, ub0, ub1);
+                    }
+                }
+                __syncwarp();
+            }
+            __syncthreads();
+        }
+        theoric_qwen38_gemm::cp_async_wait_group<0>();
+        __syncwarp();
+
+        if (kt0 == 0u && kt1 == num_k_tiles) {
+            const uint32_t out_col = tile_col0 + local_col;
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const uint32_t m_lo = static_cast<uint32_t>(mt) * 16u + gid;
+                const uint32_t m_hi = m_lo + 8u;
+                if (m_lo < M) {
+                    const float gb0 = __bfloat162float(__float2bfloat16_rn(acc_g[mt][0]));
+                    const float gb1 = __bfloat162float(__float2bfloat16_rn(acc_g[mt][1]));
+                    const float ub0 = __bfloat162float(__float2bfloat16_rn(acc_u[mt][0]));
+                    const float ub1 = __bfloat162float(__float2bfloat16_rn(acc_u[mt][1]));
+                    *reinterpret_cast<__nv_bfloat162*>(Y_ptr + static_cast<size_t>(m_lo) * N_half + out_col) =
+                        __floats2bfloat162_rn(theoric_qwen38::fast_silu(gb0) * ub0, theoric_qwen38::fast_silu(gb1) * ub1);
+                }
+                if (m_hi < M) {
+                    const float gb2 = __bfloat162float(__float2bfloat16_rn(acc_g[mt][2]));
+                    const float gb3 = __bfloat162float(__float2bfloat16_rn(acc_g[mt][3]));
+                    const float ub2 = __bfloat162float(__float2bfloat16_rn(acc_u[mt][2]));
+                    const float ub3 = __bfloat162float(__float2bfloat16_rn(acc_u[mt][3]));
+                    *reinterpret_cast<__nv_bfloat162*>(Y_ptr + static_cast<size_t>(m_hi) * N_half + out_col) =
+                        __floats2bfloat162_rn(theoric_qwen38::fast_silu(gb2) * ub2, theoric_qwen38::fast_silu(gb3) * ub3);
+                }
+            }
+        } else {
+            const uint32_t u_first = nt * num_k_tiles;
+            const uint32_t u_last = u_first + num_k_tiles - 1u;
+            const uint32_t c0 = theoric_qwen38_gemm_v2::streamk_unit_to_cta(u_first, total_units, num_ctas);
+            const uint32_t c1 = theoric_qwen38_gemm_v2::streamk_unit_to_cta(u_last, total_units, num_ctas);
+            const uint32_t expected = c1 - c0 + 1u;
+
+            const uint32_t slot = (nt == first_nt_of_cta) ? (2u * cta) : (2u * cta + 1u);
+            float* dst_slot = sk_part_ptr + static_cast<size_t>(slot) * M * 64u;
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const uint32_t m_lo = static_cast<uint32_t>(mt) * 16u + gid;
+                const uint32_t m_hi = m_lo + 8u;
+                if (m_lo < M) {
+                    theoric_qwen38_gemm_v2::stg_cg_f2(dst_slot + m_lo * 64u + local_col, acc_g[mt][0], acc_g[mt][1]);
+                    stg_rel_gpu_f2(dst_slot + m_lo * 64u + 32u + local_col, acc_u[mt][0], acc_u[mt][1]);
+                }
+                if (m_hi < M) {
+                    theoric_qwen38_gemm_v2::stg_cg_f2(dst_slot + m_hi * 64u + local_col, acc_g[mt][2], acc_g[mt][3]);
+                    stg_rel_gpu_f2(dst_slot + m_hi * 64u + 32u + local_col, acc_u[mt][2], acc_u[mt][3]);
+                }
+            }
+
+            __syncthreads();
+            if (threadIdx.x == 0u) {
+                const uint32_t prev = atom_add_rel_gpu_u32(semaphores_ptr + nt);
+                const uint32_t is_last = (prev + 1u == expected) ? 1u : 0u;
+                if (is_last) {
+                    fence_acq_rel_gpu();
+                    stg_rel_gpu_u32(semaphores_ptr + nt, 0u);
+                }
+                smem.is_last = is_last;
+            }
+            __syncthreads();
+
+            if (smem.is_last) {
+                const uint32_t total_vec4 = M << 3;
+                for (uint32_t idx = threadIdx.x; idx < total_vec4; idx += 128u) {
+                    const uint32_t m = idx >> 3;
+                    const uint32_t c4 = (idx & 7u) << 2;
+                    float4 g4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                    float4 u4 = make_float4(0.f, 0.f, 0.f, 0.f);
+
+                    for (uint32_t c = c0; c <= c1; ++c) {
+                        const uint32_t u_start_c = c * base_u + ((c < rem_u) ? c : rem_u);
+                        const uint32_t first_nt_c = u_start_c / num_k_tiles;
+                        const uint32_t c_slot = (nt == first_nt_c) ? (2u * c) : (2u * c + 1u);
+                        const float* row_base = sk_part_ptr + (static_cast<size_t>(c_slot) * M + m) * 64u;
+                        const float4 pg = theoric_qwen38::ldg_cg_f4(row_base + c4);
+                        const float4 pu = theoric_qwen38::ldg_cg_f4(row_base + 32u + c4);
+                        g4.x += pg.x; g4.y += pg.y; g4.z += pg.z; g4.w += pg.w;
+                        u4.x += pu.x; u4.y += pu.y; u4.z += pu.z; u4.w += pu.w;
+                    }
+
+                    const float gb0 = __bfloat162float(__float2bfloat16_rn(g4.x));
+                    const float gb1 = __bfloat162float(__float2bfloat16_rn(g4.y));
+                    const float gb2 = __bfloat162float(__float2bfloat16_rn(g4.z));
+                    const float gb3 = __bfloat162float(__float2bfloat16_rn(g4.w));
+
+                    const float ub0 = __bfloat162float(__float2bfloat16_rn(u4.x));
+                    const float ub1 = __bfloat162float(__float2bfloat16_rn(u4.y));
+                    const float ub2 = __bfloat162float(__float2bfloat16_rn(u4.z));
+                    const float ub3 = __bfloat162float(__float2bfloat16_rn(u4.w));
+
+                    uint2 out_u2;
+                    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+                    op[0] = __floats2bfloat162_rn(theoric_qwen38::fast_silu(gb0) * ub0, theoric_qwen38::fast_silu(gb1) * ub1);
+                    op[1] = __floats2bfloat162_rn(theoric_qwen38::fast_silu(gb2) * ub2, theoric_qwen38::fast_silu(gb3) * ub3);
+                    *reinterpret_cast<uint2*>(Y_ptr + static_cast<size_t>(m) * N_half + tile_col0 + c4) = out_u2;
+                }
+            }
+        }
+    }
+}
+
+template <int WARPS_PER_CTA, int M_TILES>
+__device__ __forceinline__ void cpasync_v6_hmma_linear_impl(
+    const __nv_bfloat16* __restrict__ X_ptr,
+    const __nv_bfloat16* __restrict__ W_ptr,
+    const __nv_bfloat16* __restrict__ residual_ptr,
+    __nv_bfloat16* __restrict__ Y_ptr,
+    float* __restrict__ part_y_ptr,
+    uint32_t* __restrict__ semaphores_ptr,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t num_splits,
+    uint32_t has_residual
+) {
+    constexpr int STAGES = 4;
+    constexpr uint32_t THREADS = 32u * WARPS_PER_CTA;
+    constexpr uint32_t BM = 16u * M_TILES;
+    constexpr uint32_t BN = 8u * WARPS_PER_CTA;
+    constexpr int X_ITERS = (BM * 8u + THREADS - 1u) / THREADS;
+    constexpr int W_ITERS = (BN * 8u) / THREADS;
+
+    __shared__ theoric_qwen38_gemm::CpAsyncLinSmem<STAGES, BM, BN> smem;
+
+    const uint32_t n_tile = blockIdx.x;
+    const uint32_t split_id = blockIdx.y;
+    const uint32_t tile_col0 = n_tile * BN;
+    if (tile_col0 >= N) return;
+
+    uint32_t k_tile_start = 0u, num_k_tiles = 0u;
+    theoric_qwen38_gemm::partition_k64(K, num_splits, split_id, k_tile_start, num_k_tiles);
+    if (num_k_tiles == 0u) return;
+
+    const uint32_t eff_m = (M < BM) ? M : BM;
+    for (uint32_t idx = threadIdx.x; idx < (STAGES * (BM - eff_m) * 8u); idx += THREADS) {
+        const uint32_t s = idx / ((BM - eff_m) * 8u);
+        const uint32_t rem = idx - s * ((BM - eff_m) * 8u);
+        const uint32_t r = eff_m + (rem >> 3);
+        const uint32_t c = rem & 7u;
+        smem.x[s][r][c] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gid = lane >> 2;
+    const uint32_t t_in_g = lane & 3u;
+
+    auto issue_stage = [&](uint32_t stage, uint32_t abs_kt) __attribute__((always_inline)) {
+        const uint32_t k_col = abs_kt << 6;
+        #pragma unroll
+        for (int it = 0; it < X_ITERS; ++it) {
+            const uint32_t idx = threadIdx.x + static_cast<uint32_t>(it) * THREADS;
+            if (idx < (eff_m << 3)) {
+                const uint32_t r = idx >> 3;
+                const uint32_t lcol = idx & 7u;
+                const uint32_t pcol = lcol ^ (r & 7u);
+                const __nv_bfloat16* src = X_ptr + static_cast<size_t>(r) * K + k_col + (lcol << 3);
+                theoric_qwen38_gemm::cp_async_cg_16(static_cast<uint32_t>(__cvta_generic_to_shared(&smem.x[stage][r][pcol])), src);
+            }
+        }
+        #pragma unroll
+        for (int it = 0; it < W_ITERS; ++it) {
+            const uint32_t idx = threadIdx.x + static_cast<uint32_t>(it) * THREADS;
+            const uint32_t r = idx >> 3;
+            const uint32_t lcol = idx & 7u;
+            const uint32_t pcol = lcol ^ (r & 7u);
+            const __nv_bfloat16* src = W_ptr + static_cast<size_t>(tile_col0 + r) * K + k_col + (lcol << 3);
+            theoric_qwen38_gemm::cp_async_cg_16(static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[stage][r][pcol])), src);
+        }
+    };
+
+    float acc[M_TILES][4];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        acc[mt][0] = 0.0f; acc[mt][1] = 0.0f; acc[mt][2] = 0.0f; acc[mt][3] = 0.0f;
+    }
+
+    #pragma unroll
+    for (uint32_t s = 0u; s < 3u; ++s) {
+        if (s < num_k_tiles) {
+            issue_stage(s, k_tile_start + s);
+        }
+        theoric_qwen38_gemm::cp_async_commit();
+    }
+
+    const uint32_t b_row = (warp_id << 3) + (lane & 7u);
+    const uint32_t b_lcol_off = (lane >> 3) & 1u;
+    const uint32_t a_lcol_off = lane >> 4;
+
+    for (uint32_t kt = 0u; kt < num_k_tiles; ++kt) {
+        const uint32_t read_s = kt & 3u;
+        const uint32_t write_s = (kt + 3u) & 3u;
+
+        if (kt + 3u < num_k_tiles) {
+            issue_stage(write_s, k_tile_start + kt + 3u);
+        }
+        theoric_qwen38_gemm::cp_async_commit();
+
+        theoric_qwen38_gemm::cp_async_wait_group<3>();
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
+            uint32_t b0, b1;
+            const uint32_t b_pcol = ((kk << 1) + b_lcol_off) ^ (b_row & 7u);
+            theoric_qwen38_gemm::ldmatrix_x2_b16(b0, b1, static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[read_s][b_row][b_pcol])));
+
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                uint32_t a0, a1, a2, a3;
+                const uint32_t a_row = static_cast<uint32_t>(mt) * 16u + (lane & 15u);
+                const uint32_t a_pcol = ((kk << 1) + a_lcol_off) ^ (a_row & 7u);
+                theoric_qwen38_gemm::ldmatrix_x4_b16(a0, a1, a2, a3, static_cast<uint32_t>(__cvta_generic_to_shared(&smem.x[read_s][a_row][a_pcol])));
+                theoric_qwen38_gemm::hmma_m16n8k16_bf16(acc[mt], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+    theoric_qwen38_gemm::cp_async_wait_group<0>();
+
+    const uint32_t out_col = tile_col0 + (warp_id << 3) + (t_in_g << 1);
+    if (num_splits == 1u) {
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const uint32_t m_lo = static_cast<uint32_t>(mt) * 16u + gid;
+            const uint32_t m_hi = m_lo + 8u;
+            if (m_lo < M) {
+                float v0 = acc[mt][0], v1 = acc[mt][1];
+                const size_t idx = static_cast<size_t>(m_lo) * N + out_col;
+                if (has_residual) {
+                    const float2 rf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(residual_ptr + idx));
+                    v0 += rf.x; v1 += rf.y;
+                }
+                *reinterpret_cast<__nv_bfloat162*>(Y_ptr + idx) = __floats2bfloat162_rn(v0, v1);
+            }
+            if (m_hi < M) {
+                float v2 = acc[mt][2], v3 = acc[mt][3];
+                const size_t idx = static_cast<size_t>(m_hi) * N + out_col;
+                if (has_residual) {
+                    const float2 rf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(residual_ptr + idx));
+                    v2 += rf.x; v3 += rf.y;
+                }
+                *reinterpret_cast<__nv_bfloat162*>(Y_ptr + idx) = __floats2bfloat162_rn(v2, v3);
+            }
+        }
+        return;
+    }
+
+    const size_t split_stride = static_cast<size_t>(M) * N;
+    float* dst_split = part_y_ptr + static_cast<size_t>(split_id) * split_stride;
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const uint32_t m_lo = static_cast<uint32_t>(mt) * 16u + gid;
+        const uint32_t m_hi = m_lo + 8u;
+        if (m_lo < M) {
+            stg_rel_gpu_f2(dst_split + static_cast<size_t>(m_lo) * N + out_col, acc[mt][0], acc[mt][1]);
+        }
+        if (m_hi < M) {
+            stg_rel_gpu_f2(dst_split + static_cast<size_t>(m_hi) * N + out_col, acc[mt][2], acc[mt][3]);
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        const uint32_t prev = atom_add_rel_gpu_u32(semaphores_ptr + n_tile);
+        const uint32_t is_last = (prev + 1u == num_splits) ? 1u : 0u;
+        if (is_last) {
+            fence_acq_rel_gpu();
+            stg_rel_gpu_u32(semaphores_ptr + n_tile, 0u);
+        }
+        smem.is_last = is_last;
+    }
+    __syncthreads();
+
+    if (smem.is_last) {
+        constexpr uint32_t VEC4_PER_ROW = BN >> 2;
+        const uint32_t total_vec4 = M * VEC4_PER_ROW;
+        for (uint32_t idx = threadIdx.x; idx < total_vec4; idx += THREADS) {
+            const uint32_t m = idx / VEC4_PER_ROW;
+            const uint32_t c4 = tile_col0 + ((idx - m * VEC4_PER_ROW) << 2);
+            const size_t mn_off = static_cast<size_t>(m) * N + c4;
+            float4 sum4 = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (uint32_t s = 0u; s < num_splits; ++s) {
+                const float4 p4 = theoric_qwen38::ldg_cg_f4(part_y_ptr + static_cast<size_t>(s) * split_stride + mn_off);
+                sum4.x += p4.x; sum4.y += p4.y; sum4.z += p4.z; sum4.w += p4.w;
+            }
+            if (has_residual) {
+                const uint2 ru = *reinterpret_cast<const uint2*>(residual_ptr + mn_off);
+                const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&ru);
+                const float2 r0 = __bfloat1622float2(rp[0]);
+                const float2 r1 = __bfloat1622float2(rp[1]);
+                sum4.x += r0.x; sum4.y += r0.y; sum4.z += r1.x; sum4.w += r1.y;
+            }
+            uint2 out_u2;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+            op[0] = __floats2bfloat162_rn(sum4.x, sum4.y);
+            op[1] = __floats2bfloat162_rn(sum4.z, sum4.w);
+            *reinterpret_cast<uint2*>(Y_ptr + mn_off) = out_u2;
+        }
+    }
+}
+
+}  // namespace theoric_qwen38_gemm_v3
+
+extern "C" __global__ __launch_bounds__(128, 5)
+void qwen38_sk1k_mlp_gate_up_swiglu_m16_bn32_b128(
+    const __nv_bfloat16* __restrict__ X_ptr,
+    const __nv_bfloat16* __restrict__ W_ptr,
+    __nv_bfloat16* __restrict__ Y_ptr,
+    float* __restrict__ sk_part_ptr,
+    uint32_t* __restrict__ semaphores_ptr,
+    uint32_t M, uint32_t N_half, uint32_t K
+) {
+    theoric_qwen38_gemm_v3::sk1k_wd_mlp_gate_up_swiglu_bn32_impl<4, 1>(
+        X_ptr, W_ptr, Y_ptr, sk_part_ptr, semaphores_ptr, M, N_half, K
+    );
+}
+
+extern "C" __global__ __launch_bounds__(128, 7)
+void qwen38_cpasync_v6_hmma_m16_bn32_b128(
+    const __nv_bfloat16* __restrict__ X_ptr,
+    const __nv_bfloat16* __restrict__ W_ptr,
+    const __nv_bfloat16* __restrict__ residual_ptr,
+    __nv_bfloat16* __restrict__ Y_ptr,
+    float* __restrict__ part_y_ptr,
+    uint32_t* __restrict__ semaphores_ptr,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t num_splits, uint32_t has_residual
+) {
+    theoric_qwen38_gemm_v3::cpasync_v6_hmma_linear_impl<4, 1>(
+        X_ptr, W_ptr, residual_ptr, Y_ptr, part_y_ptr, semaphores_ptr, M, N, K, num_splits, has_residual
+    );
+}

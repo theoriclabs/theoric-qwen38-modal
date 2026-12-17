@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight Modal H200 / B200 Synthetic Kernel Verification & Microbenchmark (`v0.5.1`).
+"""Lightweight Modal H200 / B200 Synthetic Kernel Verification & Microbenchmark (`v0.6.0`).
 
 No 55.56 GB checkpoint download required. Compiles the CUDA extension ahead-of-time in the
 Modal image layer, verifies numerical parity (`torch.testing.assert_close`) BEFORE reporting

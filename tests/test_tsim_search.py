@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TSIM_SEARCH_DIR = REPO_ROOT / "tsim_search"
 CU_PATH = REPO_ROOT / "theoric_qwen38" / "csrc" / "qwen38_27b_kernels.cu"
 LEDGER_PATH = TSIM_SEARCH_DIR / "receipts" / "tsim_sim_to_silicon_ledger.json"
-E2E_PATH = TSIM_SEARCH_DIR / "receipts" / "e2e_h200_v050_ab.json"
+E2E_PATH = TSIM_SEARCH_DIR / "receipts" / "e2e_h200_v060_ab.json"
 
 VALID_PROTOCOL_DTYPES = frozenset({
     "fp16", "bf16", "fp32", "fp64", "int8", "uint8", "int32", "int64", "bool", "bytes"
@@ -50,7 +50,7 @@ class TSimSearchRegressionTests(unittest.TestCase):
         self.assertIsNotNone(m_proj)
         self.assertIsNotNone(m_init)
         self.assertEqual(m_proj.group(1), m_init.group(1))
-        self.assertEqual(m_proj.group(1), "0.5.1")
+        self.assertEqual(m_proj.group(1), "0.6.0")
 
     def test_all_python_files_compile(self):
         py_files = sorted(REPO_ROOT.rglob("*.py"))
@@ -59,9 +59,9 @@ class TSimSearchRegressionTests(unittest.TestCase):
             with self.subTest(path=str(p.relative_to(REPO_ROOT))):
                 py_compile.compile(str(p), doraise=True)
 
-    def test_complete_48_entrypoint_and_21_family_coverage(self):
+    def test_complete_50_entrypoint_and_21_family_coverage(self):
         shipped = _extract_shipped_entrypoints(CU_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(len(shipped), 48)
+        self.assertEqual(len(shipped), 50)
 
         sys.path.insert(0, str(TSIM_SEARCH_DIR))
         try:
@@ -197,7 +197,7 @@ class TSimSearchRegressionTests(unittest.TestCase):
             text=True,
             env=env,
         )
-        self.assertIn("21 families, 48 shipped CUDA entrypoints", catalog_out)
+        self.assertIn("21 families, 50 shipped CUDA entrypoints", catalog_out)
         self.assertIn("streamk_mlp_gate_up_swiglu", catalog_out)
 
         opt_out = subprocess.check_output(
