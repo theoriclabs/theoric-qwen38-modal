@@ -45,6 +45,7 @@ class _PostImportLoader(importlib.abc.Loader):
         use_super = os.environ.get("THEORIC_QWEN38_SUPERKERNEL", "1") not in ("0", "false", "False")
         use_qkv_cache = os.environ.get("THEORIC_QWEN38_QKV_KVCACHE", "1") not in ("0", "false", "False")
         full_attn_mode = os.environ.get("THEORIC_QWEN38_FULL_ATTN", "auto")
+        enable_prefill = os.environ.get("THEORIC_QWEN38_PREFILL", "1") not in ("0", "false", "False", "off")
         try:
             if (
                 not _VLLM_DONE
@@ -58,12 +59,14 @@ class _PostImportLoader(importlib.abc.Loader):
                     use_fused_gdn_superkernel=use_super,
                     use_fused_qkv_kvcache=use_qkv_cache,
                     full_attn_mode=full_attn_mode,
+                    enable_prefill=enable_prefill,
                     preload_ext=False,
                 )
                 if os.environ.get("THEORIC_QWEN38_VERBOSE", "1") != "0":
                     sys.stderr.write(
                         f"[theoric_qwen38] Auto-patched vLLM worker (pid={os.getpid()}): "
-                        f"{sum(patched.values())}/{len(patched)} hooks active (full_attn={full_attn_mode})\n"
+                        f"{sum(patched.values())}/{len(patched)} hooks active "
+                        f"(full_attn={full_attn_mode}, prefill={int(enable_prefill)})\n"
                     )
             elif (
                 not _SGLANG_DONE
@@ -77,12 +80,14 @@ class _PostImportLoader(importlib.abc.Loader):
                     use_fused_gdn_superkernel=use_super,
                     use_fused_qkv_kvcache=use_qkv_cache,
                     full_attn_mode=full_attn_mode,
+                    enable_prefill=enable_prefill,
                     preload_ext=False,
                 )
                 if os.environ.get("THEORIC_QWEN38_VERBOSE", "1") != "0":
                     sys.stderr.write(
                         f"[theoric_qwen38] Auto-patched SGLang worker (pid={os.getpid()}): "
-                        f"{sum(patched.values())}/{len(patched)} hooks active (full_attn={full_attn_mode})\n"
+                        f"{sum(patched.values())}/{len(patched)} hooks active "
+                        f"(full_attn={full_attn_mode}, prefill={int(enable_prefill)})\n"
                     )
         except Exception as exc:
             sys.stderr.write(f"[theoric_qwen38] Autoload warning in {self._fullname}: {exc}\n")

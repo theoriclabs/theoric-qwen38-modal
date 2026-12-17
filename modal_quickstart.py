@@ -69,9 +69,14 @@ def _benchmark_on_active_gpu() -> dict:
         fused_sigmoid_gate_mul as vllm_sig_gate_mul,
     )
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+        causal_conv1d_fn as vllm_cc1d_fn,
         causal_conv1d_update as vllm_cc1d_update,
     )
+    from vllm.model_executor.layers.mamba.ops.gdn_prefill_conv import (
+        gdn_prefill_conv as vllm_gdn_prefill_conv,
+    )
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        fused_post_conv_prep as vllm_fused_post_conv_prep,
         fused_recurrent_gated_delta_rule_packed_decode as vllm_gdn_packed_decode,
     )
     from vllm.models.qwen3_5.common.fused_gdn_gated_norm import (
@@ -432,6 +437,407 @@ def _benchmark_on_active_gpu() -> dict:
         torch.cuda.empty_cache()
 
     report["full_attn_16layer"] = full_attn_rows
+
+    # ---- Prefill Sub-Workload Parity & Latency Suite (N in {128, 512, 2048, 4096}) ----
+    import subprocess
+    import triton
+    import triton.language as tl
+
+    # Audit ptxas register/spill stats on the active GPU architecture
+    arch_flag = "-arch=sm_90a" if cap[0] == 9 else "-arch=sm_100a"
+    inc_paths, _ = q38._prepare_cuda_build_paths(q38._bootstrap_cuda_home())
+    ptx_res = subprocess.run(
+        [
+            "nvcc", "-O3", "--ftz=true", "--prec-div=true", "--prec-sqrt=false",
+            arch_flag, "-std=c++20", "--ptxas-options=-v",
+            *[f"-I{p}" for p in inc_paths],
+            "-c", str(q38._CU_PATH), "-o", "/tmp/ptx_audit.o",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    spill_lines = [
+        ln for ln in (ptx_res.stderr + "\n" + ptx_res.stdout).splitlines()
+        if "spill stores" in ln and not ln.strip().startswith("0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+    ]
+    assert not spill_lines, f"Unexpected register spills on {arch_flag}: {spill_lines}"
+    print(f"\n[PTXAS Audit {arch_flag}] All decode + prefill kernels compiled with 0 bytes stack frame, 0 bytes spills!")
+
+    # Exact SGLang 1.0.0 `fused_gdn_gating` Triton kernel for direct apples-to-apples prefill comparison
+    @triton.jit
+    def _sgl_fused_gdn_gating_kernel(
+        g_ptr, beta_ptr, A_log_ptr, a_ptr, b_ptr, dt_bias_ptr,
+        stride_a, stride_b, NUM_HEADS: tl.constexpr, BLK_HEADS: tl.constexpr,
+    ):
+        i_b, i_d = tl.program_id(0), tl.program_id(2)
+        head_off = i_d * BLK_HEADS + tl.arange(0, BLK_HEADS)
+        off = i_b * NUM_HEADS + head_off
+        mask = head_off < NUM_HEADS
+        blk_A_log = tl.load(A_log_ptr + head_off, mask=mask).to(tl.float32)
+        blk_a = tl.load(a_ptr + i_b * stride_a + head_off, mask=mask).to(tl.float32)
+        blk_b = tl.load(b_ptr + i_b * stride_b + head_off, mask=mask).to(tl.float32)
+        blk_bias = tl.load(dt_bias_ptr + head_off, mask=mask).to(tl.float32)
+        x = blk_a + blk_bias
+        sp = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+        blk_g = -tl.exp(blk_A_log) * sp
+        blk_beta = tl.sigmoid(blk_b)
+        tl.store(g_ptr + off, blk_g.to(g_ptr.dtype.element_ty), mask=mask)
+        tl.store(beta_ptr + off, blk_beta.to(b_ptr.dtype.element_ty), mask=mask)
+
+    def sgl_gdn_gating_ref(A_log_t: torch.Tensor, a_t: torch.Tensor, b_t: torch.Tensor, dt_b_t: torch.Tensor):
+        n_tok = a_t.shape[0]
+        g_o = torch.empty((1, n_tok, 48), dtype=torch.float32, device=a_t.device)
+        b_o = torch.empty((1, n_tok, 48), dtype=torch.float32, device=b_t.device)
+        _sgl_fused_gdn_gating_kernel[(n_tok, 1, 6)](
+            g_o, b_o, A_log_t, a_t, b_t, dt_b_t, a_t.stride(0), b_t.stride(0), 48, 8, num_warps=1
+        )
+        return g_o, b_o
+
+    def bench_prefill_us(fn, *, cold_l2: bool, warmup: int = 10, iters: int = 40) -> float:
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        if not cold_l2:
+            reps = 5
+            try:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    for _ in range(reps):
+                        fn()
+                for _ in range(5):
+                    g.replay()
+                torch.cuda.synchronize()
+                starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+                ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+                for i in range(iters):
+                    starts[i].record()
+                    g.replay()
+                    ends[i].record()
+                torch.cuda.synchronize()
+                ts = sorted((s.elapsed_time(e) * 1000.0) / reps for s, e in zip(starts, ends))
+                mid = len(ts) // 2
+                return round(sum(ts[mid - 6 : mid + 6]) / 12.0, 2)
+            except Exception:
+                # Baseline op contains a host sync (e.g., query_start_loc.diff().to("cpu")); time warm-L2 eager
+                starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+                ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+                for i in range(iters):
+                    starts[i].record()
+                    fn()
+                    ends[i].record()
+                torch.cuda.synchronize()
+                ts = sorted(s.elapsed_time(e) * 1000.0 for s, e in zip(starts, ends))
+                mid = len(ts) // 2
+                return round(sum(ts[mid - 6 : mid + 6]) / 12.0, 2)
+
+        starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        for i in range(iters):
+            l2_flush.zero_()
+            starts[i].record()
+            fn()
+            ends[i].record()
+        torch.cuda.synchronize()
+        ts = sorted(s.elapsed_time(e) * 1000.0 for s, e in zip(starts, ends))
+        mid = len(ts) // 2
+        return round(sum(ts[mid - 6 : mid + 6]) / 12.0, 2)
+
+    prefill_report = {}
+    w5120_pf = torch.randn((5120,), dtype=torch.bfloat16, device=device) * 0.2
+    w128_pf = torch.rand((128,), dtype=torch.bfloat16, device=device) + 0.5
+    conv_w_pf = torch.randn((10240, 4), dtype=torch.bfloat16, device=device) * 0.2
+    A_log_pf = torch.randn((48,), dtype=torch.float32, device=device) * 0.3 - 0.5
+    dt_bias_pf = torch.randn((48,), dtype=torch.bfloat16, device=device) * 0.2
+
+    for N in (128, 512, 2048, 4096):
+        x_pf = torch.randn((N, 5120), dtype=torch.bfloat16, device=device)
+        r_pf = torch.randn((N, 5120), dtype=torch.bfloat16, device=device)
+
+        # Merged SGLang-style [N, 16480] & vLLM-style [N, 16384] strided views
+        merged_16480 = torch.randn((N, 16480), dtype=torch.bfloat16, device=device) * 0.5
+        qkv_strided = merged_16480[:, :10240]             # stride = (16480, 1)
+        z_strided_3d = merged_16480[:, 10240:16384].view(N, 48, 128)  # stride = (16480, 128, 1)
+        b_strided = merged_16480[:, 16384:16432]          # stride = (16480, 1)
+        a_strided = merged_16480[:, 16432:16480]          # stride = (16480, 1)
+
+        qkvz_16384 = torch.randn((N, 16384), dtype=torch.bfloat16, device=device) * 0.5
+        qkv_vllm = qkvz_16384[:, :10240]                  # stride = (16384, 1)
+        z_vllm = qkvz_16384[:, 10240:16384]               # stride = (16384, 1)
+        ba_contig = torch.randn((N, 96), dtype=torch.bfloat16, device=device) * 0.5
+        b_vllm, a_vllm = ba_contig[:, :48], ba_contig[:, 48:]
+
+        # Ragged multi-sequence varlen test covering L_s=1, L_s=2, L_s=17, and multi-chunk L_s=N-20!
+        qsl_pf = torch.tensor([0, 1, 3, 20, N], dtype=torch.int32, device=device)
+        ci_vllm = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+        ci_sgl = torch.tensor([0, 2, 3, 4], dtype=torch.int32, device=device)  # slot 0 valid in SGLang!
+        has_init_pf = torch.tensor([True, False, True, True], dtype=torch.bool, device=device)
+
+        cs_ds_base = torch.randn((8, 10240, 3), dtype=torch.bfloat16, device=device) * 0.3
+        cs_sd_base = torch.randn((8, 3, 10240), dtype=torch.bfloat16, device=device) * 0.3
+
+        # 1. Parity check: Varlen Causal Conv1d Prefill (DS & SD conv_states, strided [N, 16480], L_s=1,2,17,N-20)
+        cs_r1, cs_o1 = cs_ds_base.clone(), cs_ds_base.clone()
+        ref_conv_ds = vllm_cc1d_fn(
+            qkv_strided.transpose(0, 1), conv_w_pf, None, cs_r1, qsl_pf,
+            cache_indices=ci_vllm, has_initial_state=has_init_pf, activation="silu",
+        ).transpose(0, 1)
+        opt_conv_ds = tq.causal_conv1d_prefill_silu(
+            qkv_strided, conv_w_pf, cs_o1, qsl_pf,
+            cache_indices=ci_vllm, has_initial_state=has_init_pf, pad_slot_id=-1, null_block_id=0,
+        )
+        torch.testing.assert_close(ref_conv_ds.float(), opt_conv_ds.float(), rtol=1.6e-2, atol=3.5e-2)
+        torch.testing.assert_close(cs_r1, cs_o1, rtol=0.0, atol=0.0)
+
+        # SD layout parity check (slot 0 valid!)
+        cs_r2 = cs_sd_base.clone()
+        cs_o2 = cs_sd_base.clone()
+        ref_conv_sd = vllm_cc1d_fn(
+            qkv_strided.transpose(0, 1), conv_w_pf, None, cs_r2.transpose(-1, -2), qsl_pf,
+            cache_indices=ci_sgl, has_initial_state=has_init_pf, activation="silu", null_block_id=-1,
+        ).transpose(0, 1)
+        opt_conv_sd = tq.causal_conv1d_prefill_silu(
+            qkv_strided, conv_w_pf, cs_o2, qsl_pf,
+            cache_indices=ci_sgl, has_initial_state=has_init_pf, pad_slot_id=-1, null_block_id=-1,
+        )
+        torch.testing.assert_close(ref_conv_sd.float(), opt_conv_sd.float(), rtol=1.6e-2, atol=3.5e-2)
+        torch.testing.assert_close(cs_r2, cs_o2, rtol=0.0, atol=0.0)
+
+        # 2. Parity check: 2-into-1 `gdn_prefill_fused_conv_prep` vs live vLLM `gdn_prefill_conv`
+        for g_exp_flag in (False, True):
+            cs_r3, cs_o3 = cs_ds_base.clone(), cs_ds_base.clone()
+            rq_g, rk_g, rv_g, rg_g, rb_g = vllm_gdn_prefill_conv(
+                qkv_vllm, conv_w_pf, cs_r3, qsl_pf, ci_vllm, has_init_pf,
+                a_vllm, b_vllm, A_log_pf, dt_bias_pf, 16, 128, output_g_exp=g_exp_flag, beta_scale=1.0,
+            )
+            oq_g, ok_g, ov_g, og_g, ob_g = tq.gdn_prefill_fused_conv_prep(
+                qkv_vllm, conv_w_pf, cs_o3, qsl_pf, ci_vllm, has_init_pf,
+                a_vllm, b_vllm, A_log_pf, dt_bias_pf, output_g_exp=g_exp_flag, beta_scale=1.0,
+            )
+            torch.testing.assert_close(rq_g.float(), oq_g.float(), rtol=1.6e-2, atol=3.5e-2)
+            torch.testing.assert_close(rk_g.float(), ok_g.float(), rtol=1.6e-2, atol=3.5e-2)
+            torch.testing.assert_close(rv_g.float(), ov_g.float(), rtol=1.6e-2, atol=3.5e-2)
+            torch.testing.assert_close(rg_g, og_g, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(rb_g, ob_g, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(cs_r3, cs_o3, rtol=0.0, atol=0.0)
+
+        # 3. Parity check: `gdn_prefill_post_conv_prep` vs vLLM Triton `fused_post_conv_prep`
+        rq_p, rk_p, rv_p, rg_p, rb_p = vllm_fused_post_conv_prep(
+            opt_conv_ds, a_vllm, b_vllm, A_log_pf, dt_bias_pf, 16, 128, 128,
+            apply_l2norm=True, output_g_exp=False, beta_scale=1.0,
+        )
+        oq_p, ok_p, ov_p, og_p, ob_p = tq.gdn_prefill_post_conv_prep(
+            opt_conv_ds, a_vllm, b_vllm, A_log_pf, dt_bias_pf,
+            apply_l2norm=True, output_g_exp=False, beta_scale=1.0,
+        )
+        torch.testing.assert_close(rq_p.float(), oq_p.float(), rtol=1.6e-2, atol=3.5e-2)
+        torch.testing.assert_close(rk_p.float(), ok_p.float(), rtol=1.6e-2, atol=3.5e-2)
+        torch.testing.assert_close(rv_p, ov_p, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(rg_p, og_p, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(rb_p, ob_p, rtol=1e-5, atol=1e-5)
+
+        # 4. Parity check: `gdn_prefill_gating` vs SGLang Triton `fused_gdn_gating`
+        rg_sgl, rb_sgl = sgl_gdn_gating_ref(A_log_pf, a_strided, b_strided, dt_bias_pf)
+        og_sgl, ob_sgl = tq.gdn_prefill_gating(A_log_pf, a_strided, b_strided, dt_bias_pf)
+        torch.testing.assert_close(rg_sgl, og_sgl, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(rb_sgl, ob_sgl, rtol=0.0, atol=0.0)
+
+        # 5. Parity check: Prefill `qkv_rmsnorm_mrope_kvcache(..., return_k=True)`
+        qkv_pf = torch.randn((N, 14336), dtype=torch.bfloat16, device=device) * 0.5
+        qg_pf, ki_pf, vi_pf = qkv_pf[:, :12288], qkv_pf[:, 12288:13312], qkv_pf[:, 13312:14336]
+        pos_pf = torch.arange(0, N, dtype=torch.int64, device=device).unsqueeze(0).expand(3, N).contiguous()
+        n_kv_blks = (N // 16) + 4
+        kc_pf_r = torch.zeros((n_kv_blks, 16, 4, 256), dtype=torch.bfloat16, device=device)
+        vc_pf_r = torch.zeros((n_kv_blks, 16, 4, 256), dtype=torch.bfloat16, device=device)
+        kc_pf_o, vc_pf_o = kc_pf_r.clone(), vc_pf_r.clone()
+        kv_slots_pf = torch.arange(16, 16 + N, dtype=torch.int64, device=device)
+
+        rq_pf, rk_pf, rg_pf = vllm_qk_rope_gate(
+            qg_pf, ki_pf, wq, wk, cos_sin, pos_pf, 1e-6, 24, 4, 256, 64, mrope_section=[11, 11, 10], norm_beta=1.0
+        )
+        vllm_reshape_and_cache(
+            rk_pf.view(N, 4, 256), vi_pf.view(N, 4, 256), kc_pf_r, vc_pf_r,
+            kv_slots_pf, "auto", kv_unit_scale, kv_unit_scale,
+        )
+        oq_pf, ok_pf, og_pf = tq.qkv_rmsnorm_mrope_kvcache(
+            qg_pf, ki_pf, vi_pf, wq, wk, cos_sin, pos_pf, kc_pf_o, vc_pf_o, kv_slots_pf, 1e-6, return_k=True
+        )
+        torch.testing.assert_close(rq_pf.float(), oq_pf.float(), rtol=1.6e-2, atol=3.5e-2)
+        torch.testing.assert_close(rk_pf.float(), ok_pf.float(), rtol=1.6e-2, atol=3.5e-2)
+        torch.testing.assert_close(rg_pf.float(), og_pf.float(), rtol=1.6e-2, atol=3.5e-2)
+        torch.testing.assert_close(kc_pf_r.float(), kc_pf_o.float(), rtol=1.6e-2, atol=3.5e-2)
+        torch.testing.assert_close(vc_pf_r, vc_pf_o, rtol=0.0, atol=0.0)
+
+        # 6. Parity check: Prefill RMSNorm (5120), Gated RMSNorm (strided 3D Z), Sigmoid Gate, Sliced SwiGLU
+        xr_pf, rr_pf = x_pf.clone(), r_pf.clone()
+        xo_pf, ro_pf = x_pf.clone(), r_pf.clone()
+        fi_gemma_add_rmsnorm(xr_pf, rr_pf, w5120_pf, 1e-6)
+        tq.fused_add_rmsnorm_2in_inplace(xo_pf, ro_pf, w5120_pf, 1e-6)
+        torch.testing.assert_close(xr_pf.float(), xo_pf.float(), rtol=1.6e-2, atol=3.5e-2)
+
+        gdn_o_pf = torch.randn((N, 48, 128), dtype=torch.bfloat16, device=device) * 0.5
+        gn_r = torch.empty((N, 6144), dtype=torch.bfloat16, device=device)
+        gn_o = torch.empty((N * 48, 128), dtype=torch.bfloat16, device=device)
+        vllm_fggn(
+            x=gdn_o_pf.view(N, 6144), z=merged_16480[:, 10240:16384], weight=w128_pf, out=gn_r,
+            eps=1e-6, num_v_heads=48, head_v_dim=128, norm_before_gate=True, activation="swish",
+        )
+        q38._op_rmsnorm_gated_inplace(gdn_o_pf.view(N * 48, 128), w128_pf, z_strided_3d, gn_o, 1e-6)
+        torch.testing.assert_close(gn_r.float(), gn_o.view(N, 6144).float(), rtol=1.6e-2, atol=3.5e-2)
+
+        ao_pf = torch.randn((N, 6144), dtype=torch.bfloat16, device=device)
+        ag_pf = torch.randn((N, 6144), dtype=torch.bfloat16, device=device)
+        gu_pf = torch.randn((N, 34816), dtype=torch.bfloat16, device=device)
+        torch.testing.assert_close(
+            vllm_sig_call(ao_pf, ag_pf).float(), tq.attn_sigmoid_gate(ao_pf, ag_pf).float(), rtol=1.6e-2, atol=3.5e-2
+        )
+        torch.testing.assert_close(
+            vllm_silu_call(gu_pf).float(), tq.sliced_swiglu(gu_pf).float(), rtol=1.6e-2, atol=4e-2
+        )
+
+        # Single-sequence query_start_loc=[0, N] for realistic prefill latency benchmarking
+        qsl_1 = torch.tensor([0, N], dtype=torch.int32, device=device)
+        ci_1 = torch.tensor([1], dtype=torch.int32, device=device)
+        hi_1 = torch.tensor([False], dtype=torch.bool, device=device)
+        # Pre-populate metadata fallback avoidance: benchmark both gdn_prefill_conv (C++) & Triton conv+prep
+        cs_b1 = cs_ds_base.clone()
+        cs_b2 = cs_ds_base.clone()
+
+        pf_pairs = [
+            ("rmsnorm1_inplace (vs FlashInfer)", 129,
+             lambda: fi_gemma_add_rmsnorm(xr_pf, rr_pf, w5120_pf, 1e-6),
+             lambda: q38._op_rmsnorm1_inplace(xo_pf, ro_pf, w5120_pf, 1e-6)),
+            ("gdn_prefill_conv 2->1 (vs vLLM C++)", 48,
+             lambda: vllm_gdn_prefill_conv(
+                 qkv_vllm, conv_w_pf, cs_b1, qsl_1, ci_1, hi_1, a_vllm, b_vllm, A_log_pf, dt_bias_pf, 16, 128
+             ),
+             lambda: q38._op_gdn_prefill_fused_conv_prep(
+                 qkv_vllm, conv_w_pf, cs_b2, qsl_1, ci_1, hi_1, a_vllm, b_vllm, A_log_pf, dt_bias_pf,
+                 3, 1, False, 1.0, -1, 0
+             )),
+            ("causal_conv1d_prefill (vs Triton)", 48,
+             lambda: vllm_cc1d_fn(
+                 qkv_strided.transpose(0, 1), conv_w_pf, None, cs_b1, qsl_1,
+                 cache_indices=ci_1, has_initial_state=hi_1, activation="silu",
+             ),
+             lambda: q38._op_conv1d_prefill_flex(
+                 qkv_strided, conv_w_pf, cs_b2, qsl_1, ci_1, hi_1, 3, 1, -1, 0, True
+             )),
+            ("gdn_post_conv_prep (vs vLLM Triton)", 48,
+             lambda: vllm_fused_post_conv_prep(
+                 opt_conv_ds, a_vllm, b_vllm, A_log_pf, dt_bias_pf, 16, 128, 128
+             ),
+             lambda: q38._op_gdn_prefill_post_conv_prep(
+                 opt_conv_ds, a_vllm, b_vllm, A_log_pf, dt_bias_pf, True, False, 1.0
+             )),
+            ("gdn_prefill_gating (vs SGLang Triton)", 48,
+             lambda: sgl_gdn_gating_ref(A_log_pf, a_strided, b_strided, dt_bias_pf),
+             lambda: q38._op_gdn_prefill_gating(A_log_pf, a_strided, b_strided, dt_bias_pf, True, 1.0, 20.0)),
+            ("rmsnorm_gated_silu (strided Z)", 48,
+             lambda: vllm_fggn(
+                 x=gdn_o_pf.view(N, 6144), z=z_vllm, weight=w128_pf, out=gn_r,
+                 eps=1e-6, num_v_heads=48, head_v_dim=128, norm_before_gate=True, activation="swish",
+             ),
+             lambda: q38._op_rmsnorm_gated_inplace(gdn_o_pf.view(N * 48, 128), w128_pf, z_strided_3d, gn_o, 1e-6)),
+            ("qkv_mrope_kvcache_prefill (2->1)", 16,
+             lambda: (
+                 vllm_qk_rope_gate(
+                     qg_pf, ki_pf, wq, wk, cos_sin, pos_pf, 1e-6, 24, 4, 256, 64,
+                     mrope_section=[11, 11, 10], norm_beta=1.0,
+                 ),
+                 vllm_reshape_and_cache(
+                     rk_pf.view(N, 4, 256), vi_pf.view(N, 4, 256), kc_pf_r, vc_pf_r,
+                     kv_slots_pf, "auto", kv_unit_scale, kv_unit_scale,
+                 ),
+             ),
+             lambda: q38._op_qkv_mrope_kvcache_prefill_flex(
+                 qg_pf, ki_pf, vi_pf, wq, wk, cos_sin, pos_pf, kc_pf_o, vc_pf_o, kv_slots_pf, 1e-6
+             )),
+            ("attn_sigmoid_gate (vs Triton)", 16,
+             lambda: vllm_sig_gate_mul(ao_pf, ag_pf),
+             lambda: q38._op_sigmoid_gate_inplace(ao_pf, ag_pf, 6144)),
+            ("sliced_swiglu (vs vLLM C++ CUDA)", 64,
+             lambda: vllm_silu_call(gu_pf),
+             lambda: q38._op_sliced_swiglu(gu_pf)),
+        ]
+
+        print(f"\n================ Prefill N={N:4d} Tokens (All assert_close parity checks PASSED) ================")
+        print(f"{'Prefill Sub-Workload':37s} | {'Calls':>5s} | {'Cold-L2 (Stock -> Ours)':>30s} | {'Warm/Graph (Stock -> Ours)':>30s}")
+        print("-" * 112)
+        n_res = {}
+        for name, calls, fn_base, fn_opt in pf_pairs:
+            cb = bench_prefill_us(fn_base, cold_l2=True)
+            co = bench_prefill_us(fn_opt, cold_l2=True)
+            wb = bench_prefill_us(fn_base, cold_l2=False)
+            wo = bench_prefill_us(fn_opt, cold_l2=False)
+            n_res[name] = {
+                "calls": calls,
+                "stock_cold_us": cb, "theoric_cold_us": co, "cold_speedup": round(cb / co, 2),
+                "stock_warm_us": wb, "theoric_warm_us": wo, "warm_speedup": round(wb / wo, 2),
+            }
+            print(
+                f"{name:37s} | {calls:4d}x | {cb:7.2f} -> {co:7.2f} us ({cb/co:4.2f}x) | "
+                f"{wb:7.2f} -> {wo:7.2f} us ({wb/wo:4.2f}x)"
+            )
+
+        # Compute 64-layer non-GEMM prefill totals (Cold-L2 is realistic for large-activation prefill!)
+        vllm_64_base_ms = (
+            129 * n_res["rmsnorm1_inplace (vs FlashInfer)"]["stock_cold_us"]
+            + 48 * n_res["gdn_prefill_conv 2->1 (vs vLLM C++)"]["stock_cold_us"]
+            + 48 * n_res["rmsnorm_gated_silu (strided Z)"]["stock_cold_us"]
+            + 16 * n_res["qkv_mrope_kvcache_prefill (2->1)"]["stock_cold_us"]
+            + 16 * n_res["attn_sigmoid_gate (vs Triton)"]["stock_cold_us"]
+            + 64 * n_res["sliced_swiglu (vs vLLM C++ CUDA)"]["stock_cold_us"]
+        ) / 1000.0
+        vllm_64_opt_ms = (
+            129 * n_res["rmsnorm1_inplace (vs FlashInfer)"]["theoric_cold_us"]
+            + 48 * n_res["gdn_prefill_conv 2->1 (vs vLLM C++)"]["theoric_cold_us"]
+            + 48 * n_res["rmsnorm_gated_silu (strided Z)"]["theoric_cold_us"]
+            + 16 * n_res["qkv_mrope_kvcache_prefill (2->1)"]["theoric_cold_us"]
+            + 16 * n_res["attn_sigmoid_gate (vs Triton)"]["theoric_cold_us"]
+            + 64 * n_res["sliced_swiglu (vs vLLM C++ CUDA)"]["theoric_cold_us"]
+        ) / 1000.0
+        sgl_64_base_ms = (
+            129 * n_res["rmsnorm1_inplace (vs FlashInfer)"]["stock_cold_us"]
+            + 48 * n_res["causal_conv1d_prefill (vs Triton)"]["stock_cold_us"]
+            + 48 * n_res["gdn_prefill_gating (vs SGLang Triton)"]["stock_cold_us"]
+            + 48 * n_res["rmsnorm_gated_silu (strided Z)"]["stock_cold_us"]
+            + 16 * n_res["qkv_mrope_kvcache_prefill (2->1)"]["stock_cold_us"]
+            + 16 * n_res["attn_sigmoid_gate (vs Triton)"]["stock_cold_us"]
+            + 64 * n_res["sliced_swiglu (vs vLLM C++ CUDA)"]["stock_cold_us"]
+        ) / 1000.0
+        sgl_64_opt_ms = (
+            129 * n_res["rmsnorm1_inplace (vs FlashInfer)"]["theoric_cold_us"]
+            + 48 * n_res["causal_conv1d_prefill (vs Triton)"]["theoric_cold_us"]
+            + 48 * n_res["gdn_prefill_gating (vs SGLang Triton)"]["theoric_cold_us"]
+            + 48 * n_res["rmsnorm_gated_silu (strided Z)"]["theoric_cold_us"]
+            + 16 * n_res["qkv_mrope_kvcache_prefill (2->1)"]["theoric_cold_us"]
+            + 16 * n_res["attn_sigmoid_gate (vs Triton)"]["theoric_cold_us"]
+            + 64 * n_res["sliced_swiglu (vs vLLM C++ CUDA)"]["theoric_cold_us"]
+        ) / 1000.0
+        n_res["_totals_64layer_cold_ms"] = {
+            "vllm_stock_ms": round(vllm_64_base_ms, 3),
+            "vllm_theoric_ms": round(vllm_64_opt_ms, 3),
+            "vllm_saved_ms": round(vllm_64_base_ms - vllm_64_opt_ms, 3),
+            "vllm_speedup": round(vllm_64_base_ms / vllm_64_opt_ms, 2),
+            "sglang_stock_ms": round(sgl_64_base_ms, 3),
+            "sglang_theoric_ms": round(sgl_64_opt_ms, 3),
+            "sglang_saved_ms": round(sgl_64_base_ms - sgl_64_opt_ms, 3),
+            "sglang_speedup": round(sgl_64_base_ms / sgl_64_opt_ms, 2),
+        }
+        print(
+            f"  -> 64-Layer Non-GEMM Prefill Total (vLLM path):   {vllm_64_base_ms:6.2f} -> {vllm_64_opt_ms:6.2f} ms "
+            f"({vllm_64_base_ms/vllm_64_opt_ms:4.2f}x, -{vllm_64_base_ms - vllm_64_opt_ms:.2f} ms)"
+        )
+        print(
+            f"  -> 64-Layer Non-GEMM Prefill Total (SGLang path): {sgl_64_base_ms:6.2f} -> {sgl_64_opt_ms:6.2f} ms "
+            f"({sgl_64_base_ms/sgl_64_opt_ms:4.2f}x, -{sgl_64_base_ms - sgl_64_opt_ms:.2f} ms)"
+        )
+        prefill_report[str(N)] = n_res
+        del x_pf, r_pf, merged_16480, qkvz_16384, qkv_pf, kc_pf_r, vc_pf_r, kc_pf_o, vc_pf_o, gu_pf, ao_pf, ag_pf
+        torch.cuda.empty_cache()
+
+    report["prefill"] = prefill_report
     return report
 
 
@@ -446,11 +852,18 @@ def run_b200() -> dict:
 
 
 @app.local_entrypoint()
-def main(gpu: str = "H200"):
+def main(gpu: str = "H200", out_json: str = ""):
+    import json
     g = gpu.strip().upper()
     if g == "H200":
-        run_h200.remote()
+        res = {"H200": run_h200.remote()}
     elif g == "B200":
-        run_b200.remote()
+        res = {"B200": run_b200.remote()}
+    elif g == "BOTH":
+        c_h, c_b = run_h200.spawn(), run_b200.spawn()
+        res = {"H200": c_h.get(), "B200": c_b.get()}
     else:
-        raise ValueError(f"Unsupported --gpu {gpu}; choose H200 or B200")
+        raise ValueError(f"Unsupported --gpu {gpu}; choose H200, B200, or BOTH")
+    if out_json:
+        Path(out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(f"\nSaved structured benchmark receipt to {out_json}")

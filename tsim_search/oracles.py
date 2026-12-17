@@ -1,17 +1,21 @@
 """Pure-Python (stdlib-only, zero GPU / PyTorch / NumPy required) IEEE-754 FP32 & RNE-BF16
-reference oracles and deterministic input builders for all 11 Qwen/Qwen3.8-27B decode workloads:
+reference oracles and deterministic input builders for all 15 Qwen/Qwen3.8-27B decode & prefill workloads:
 
-  1. `rms_norm_1`               (64x/step) — 2-input residual add + zero-centered (1+w) RMSNorm (D=5120)
-  2. `rms_norm_3`               (64x/step) — 3-input residual add + live residual out + (1+w) RMSNorm (D=5120)
-  3. `gated_delta_rule`         (48x/step) — 16K/48V (3:1 GVA) Gated DeltaNet FP32 state recurrence (D=128)
-  4. `causal_conv1d`            (48x/step) — D=10240, K=4 causal depthwise conv1d state update + SiLU
-  5. `rmsnorm_gated_silu`       (48x/step) — 48x128 RMSNormGated x strided SiLU(Z)
-  6. `qk_rmsnorm_mrope_gate`    (16x/step) — 24Q+4K (1+w) RMSNorm + partial MRoPE [11,11,10] + gate split
-  7. `sliced_swiglu`            (64x/step) — [B, 34816] -> [B, 17408] slice + SiLU(gate) * up
-  8. `attn_sigmoid_gate`        (16x/step) — D=6144 attn_out * sigmoid(gate)
-  9. `gdn_fused_superkernel`    (48x/step) — 4-into-1 packed_ba + GDN FP32 recurrence + RMSNormGated + SiLU(Z)
- 10. `qkv_rmsnorm_mrope_kvcache`(16x/step) — 32 warps/tok fused QKV RMSNorm + MRoPE + gate + paged KV-cache write
- 11. `paged_gqa_decode`         (16x/step) — 6:1 GQA (24Q/4KV, D=256) paged decode + atomic Split-KV + sigmoid gate
+  1. `rms_norm_1`                   (129x) — 2-input residual add + zero-centered (1+w) RMSNorm (D=5120)
+  2. `rms_norm_3`                   (64x)  — 3-input residual add + live residual out + (1+w) RMSNorm (D=5120)
+  3. `gated_delta_rule`             (48x)  — 16K/48V (3:1 GVA) Gated DeltaNet FP32 state recurrence (D=128)
+  4. `causal_conv1d`                (48x)  — D=10240, K=4 decode causal depthwise conv1d state update + SiLU
+  5. `rmsnorm_gated_silu`           (48x)  — 48x128 RMSNormGated x strided SiLU(Z) (decode & prefill)
+  6. `qk_rmsnorm_mrope_gate`        (16x)  — 24Q+4K (1+w) RMSNorm + partial MRoPE [11,11,10] + gate split
+  7. `sliced_swiglu`                (64x)  — [N, 34816] -> [N, 17408] slice + SiLU(gate) * up (decode & prefill)
+  8. `attn_sigmoid_gate`            (16x)  — D=6144 attn_out * sigmoid(gate) (decode & prefill)
+  9. `gdn_fused_superkernel`        (48x)  — 4-into-1 packed_ba + GDN FP32 recurrence + RMSNormGated + SiLU(Z)
+ 10. `qkv_rmsnorm_mrope_kvcache`    (16x)  — 32 warps/tok fused QKV RMSNorm + MRoPE + gate + paged KV-cache write
+ 11. `paged_gqa_decode`             (16x)  — 6:1 GQA (24Q/4KV, D=256) paged decode + atomic Split-KV + sigmoid gate
+ 12. `causal_conv1d_prefill`        (48x)  — Varlen ragged prefill causal depthwise conv1d + race-free state + SiLU
+ 13. `gdn_prefill_fused_conv_prep`  (48x)  — 2-into-1 prefill causal conv1d + SiLU + L2Norm(Q,K) + V split + gating
+ 14. `gdn_prefill_post_conv_prep`   (48x)  — Prefill post-conv L2Norm(Q,K) + V split + FP32 softplus/sigmoid gating
+ 15. `gdn_prefill_gating`           (48x)  — 100%-active-lane 48-head GDN prefill FP32 gating (96x fewer CTAs)
 """
 from __future__ import annotations
 
@@ -382,6 +386,7 @@ def oracle_qkv_rmsnorm_mrope_kvcache(
     batch_b: int,
     block_size: int = 16,
     pos_stride_m: int = 64,
+    include_k_out: bool = False,
 ) -> dict[str, bytes]:
     qk = oracle_qk_rmsnorm_mrope_gate(
         q_gate_raw,
@@ -412,12 +417,15 @@ def oracle_qkv_rmsnorm_mrope_kvcache(
         k_cache_exp[dst_byte : dst_byte + 2048] = k_out_raw[2 * (b_idx * 1024) : 2 * ((b_idx + 1) * 1024)]
         v_cache_exp[dst_byte : dst_byte + 2048] = v_in_raw[2 * (b_idx * 1024) : 2 * ((b_idx + 1) * 1024)]
 
-    return {
+    res = {
         "q_out": qk["q_out"],
         "gate_out": qk["gate_out"],
         "k_cache": bytes(k_cache_exp),
         "v_cache": bytes(v_cache_exp),
     }
+    if include_k_out:
+        res["k_out"] = k_out_raw
+    return res
 
 
 def oracle_paged_gqa_decode(
@@ -492,6 +500,232 @@ def oracle_attn_sigmoid_gate(attn_out_raw: bytes, gate_raw: bytes) -> dict[str, 
     ao = unpack_bf16(attn_out_raw)
     gt = unpack_bf16(gate_raw)
     return {"out": pack_bf16([a * sigmoid_f32(g) for a, g in zip(ao, gt)])}
+
+
+def oracle_causal_conv1d_prefill(
+    x_raw: bytes,
+    w_raw: bytes,
+    conv_state_raw: bytes,
+    query_start_loc_raw: bytes,
+    cache_indices_raw: bytes,
+    has_init_raw: bytes,
+    total_tokens: int,
+    x_tok_stride: int = 10240,
+    out_tok_stride: int = 10240,
+    conv_slot_stride: int = 30720,
+    conv_dim_stride: int = 3,
+    conv_tap_stride: int = 1,
+    pad_slot_id: int = -1,
+    null_block_id: int = -1,
+    apply_silu: bool = True,
+) -> dict[str, bytes]:
+    x = unpack_bf16(x_raw)
+    w = unpack_bf16(w_raw)
+    cs = list(unpack_bf16(conv_state_raw))
+    qsl = [v for (v,) in struct.iter_unpack("<i", query_start_loc_raw)]
+    slots = [v for (v,) in struct.iter_unpack("<i", cache_indices_raw)]
+    has_init = list(has_init_raw)
+    num_seqs = len(slots)
+    d = 10240
+    out = [0.0] * (total_tokens * out_tok_stride)
+
+    for s in range(num_seqs):
+        seq_start = qsl[s]
+        seq_end = qsl[s + 1]
+        if seq_end <= seq_start:
+            continue
+        slot = slots[s]
+        valid_slot = (slot >= 0) and (slot != pad_slot_id) and (slot != null_block_id)
+        use_init = valid_slot and (has_init[s] != 0)
+        s_base = slot * conv_slot_stride
+
+        for c in range(d):
+            if use_init:
+                cb = s_base + c * conv_dim_stride
+                r0 = cs[cb]
+                r1 = cs[cb + conv_tap_stride]
+                r2 = cs[cb + 2 * conv_tap_stride]
+            else:
+                r0 = 0.0
+                r1 = 0.0
+                r2 = 0.0
+
+            wb = c * 4
+            w0, w1, w2, w3 = w[wb], w[wb + 1], w[wb + 2], w[wb + 3]
+            for t in range(seq_start, seq_end):
+                xv = x[t * x_tok_stride + c]
+                acc = r0 * w0 + r1 * w1 + r2 * w2 + xv * w3
+                out[t * out_tok_stride + c] = silu_f32(acc) if apply_silu else acc
+                r0, r1, r2 = r1, r2, xv
+
+            if valid_slot:
+                cb = s_base + c * conv_dim_stride
+                cs[cb] = r0
+                cs[cb + conv_tap_stride] = r1
+                cs[cb + 2 * conv_tap_stride] = r2
+
+    return {"out": pack_bf16(out), "conv_state": pack_bf16(cs)}
+
+
+def oracle_gdn_prefill_post_conv_prep(
+    conv_out_raw: bytes,
+    a_raw: bytes,
+    b_raw: bytes,
+    A_log_raw: bytes,
+    dt_bias_raw: bytes,
+    total_tokens: int,
+    x_tok_stride: int = 10240,
+    a_tok_stride: int = 48,
+    b_tok_stride: int = 48,
+    apply_l2norm: bool = True,
+    dt_is_f32: bool = False,
+    output_g_exp: bool = False,
+    beta_scale: float = 1.0,
+) -> dict[str, bytes]:
+    conv = unpack_bf16(conv_out_raw)
+    a = unpack_bf16(a_raw)
+    b = unpack_bf16(b_raw)
+    A_log = unpack_f32(A_log_raw)
+    dt_bias = unpack_f32(dt_bias_raw) if dt_is_f32 else unpack_bf16(dt_bias_raw)
+
+    q_out = [0.0] * (total_tokens * 2048)
+    k_out = [0.0] * (total_tokens * 2048)
+    v_out = [0.0] * (total_tokens * 6144)
+    g_out = [0.0] * (total_tokens * 48)
+    beta_out = [0.0] * (total_tokens * 48)
+
+    for t in range(total_tokens):
+        row_base = t * x_tok_stride
+        for hk in range(16):
+            qv = conv[row_base + hk * 128 : row_base + (hk + 1) * 128]
+            kv = conv[row_base + 2048 + hk * 128 : row_base + 2048 + (hk + 1) * 128]
+            if apply_l2norm:
+                inv_q = 1.0 / math.sqrt(sum(v * v for v in qv) + 1e-6)
+                inv_k = 1.0 / math.sqrt(sum(v * v for v in kv) + 1e-6)
+                qv = [v * inv_q for v in qv]
+                kv = [v * inv_k for v in kv]
+            q_out[t * 2048 + hk * 128 : t * 2048 + (hk + 1) * 128] = qv
+            k_out[t * 2048 + hk * 128 : t * 2048 + (hk + 1) * 128] = kv
+
+        v_out[t * 6144 : (t + 1) * 6144] = conv[row_base + 4096 : row_base + 10240]
+
+        for hv in range(48):
+            xg = a[t * a_tok_stride + hv] + dt_bias[hv]
+            sp = math.log1p(math.exp(xg)) if xg <= 20.0 else xg
+            gv = -math.exp(A_log[hv]) * sp
+            if output_g_exp:
+                gv = math.exp(gv)
+            bv = beta_scale * sigmoid_f32(b[t * b_tok_stride + hv])
+            g_out[t * 48 + hv] = gv
+            beta_out[t * 48 + hv] = bv
+
+    return {
+        "q_out": pack_bf16(q_out),
+        "k_out": pack_bf16(k_out),
+        "v_out": pack_bf16(v_out),
+        "g_out": pack_f32(g_out),
+        "beta_out": pack_f32(beta_out),
+    }
+
+
+def oracle_gdn_prefill_fused_conv_prep(
+    x_raw: bytes,
+    w_raw: bytes,
+    conv_state_raw: bytes,
+    query_start_loc_raw: bytes,
+    cache_indices_raw: bytes,
+    has_init_raw: bytes,
+    a_raw: bytes,
+    b_raw: bytes,
+    A_log_raw: bytes,
+    dt_bias_raw: bytes,
+    total_tokens: int,
+    x_tok_stride: int = 10240,
+    a_tok_stride: int = 48,
+    b_tok_stride: int = 48,
+    conv_slot_stride: int = 30720,
+    conv_dim_stride: int = 3,
+    conv_tap_stride: int = 1,
+    dt_is_f32: bool = False,
+    output_g_exp: bool = False,
+    beta_scale: float = 1.0,
+    pad_slot_id: int = -1,
+    null_block_id: int = 0,
+) -> dict[str, bytes]:
+    conv = oracle_causal_conv1d_prefill(
+        x_raw,
+        w_raw,
+        conv_state_raw,
+        query_start_loc_raw,
+        cache_indices_raw,
+        has_init_raw,
+        total_tokens=total_tokens,
+        x_tok_stride=x_tok_stride,
+        out_tok_stride=10240,
+        conv_slot_stride=conv_slot_stride,
+        conv_dim_stride=conv_dim_stride,
+        conv_tap_stride=conv_tap_stride,
+        pad_slot_id=pad_slot_id,
+        null_block_id=null_block_id,
+        apply_silu=True,
+    )
+    prep = oracle_gdn_prefill_post_conv_prep(
+        conv["out"],
+        a_raw,
+        b_raw,
+        A_log_raw,
+        dt_bias_raw,
+        total_tokens=total_tokens,
+        x_tok_stride=10240,
+        a_tok_stride=a_tok_stride,
+        b_tok_stride=b_tok_stride,
+        apply_l2norm=True,
+        dt_is_f32=dt_is_f32,
+        output_g_exp=output_g_exp,
+        beta_scale=beta_scale,
+    )
+    return {
+        "conv_state": conv["conv_state"],
+        "q_out": prep["q_out"],
+        "k_out": prep["k_out"],
+        "v_out": prep["v_out"],
+        "g_out": prep["g_out"],
+        "beta_out": prep["beta_out"],
+    }
+
+
+def oracle_gdn_prefill_gating(
+    A_log_raw: bytes,
+    a_raw: bytes,
+    b_raw: bytes,
+    dt_bias_raw: bytes,
+    total_tokens: int,
+    a_tok_stride: int = 48,
+    b_tok_stride: int = 48,
+    dt_is_f32: bool = False,
+    round_beta_bf16: bool = True,
+    softplus_beta: float = 1.0,
+    softplus_threshold: float = 20.0,
+) -> dict[str, bytes]:
+    A_log = unpack_f32(A_log_raw)
+    a = unpack_bf16(a_raw)
+    b = unpack_bf16(b_raw)
+    dt_bias = unpack_f32(dt_bias_raw) if dt_is_f32 else unpack_bf16(dt_bias_raw)
+
+    g_out = [0.0] * (total_tokens * 48)
+    beta_out = [0.0] * (total_tokens * 48)
+    for t in range(total_tokens):
+        for hv in range(48):
+            x = a[t * a_tok_stride + hv] + dt_bias[hv]
+            bx = softplus_beta * x
+            sp = x if bx > softplus_threshold else (math.log1p(math.exp(bx)) / softplus_beta)
+            g_out[t * 48 + hv] = -math.exp(A_log[hv]) * sp
+            bv = sigmoid_f32(b[t * b_tok_stride + hv])
+            if round_beta_bf16:
+                bv = bf16_round(bv)
+            beta_out[t * 48 + hv] = bv
+
+    return {"g_out": pack_f32(g_out), "beta_out": pack_f32(beta_out)}
 
 
 def compare_tensor_bytes(actual_raw: bytes, ref_raw: bytes, dtype: str) -> dict[str, Any]:

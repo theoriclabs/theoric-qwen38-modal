@@ -1,6 +1,6 @@
 # `theoric-qwen38` — Drop-In Hopper (`sm_90a`) & Blackwell (`sm_100a`) CUDA Kernels for `Qwen/Qwen3.8-27B` on Modal
 
-Drop-in CUDA C++ kernels (`H200` / `H100` `sm_90a` and `B200` `sm_100a`) for **`Qwen/Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`), discovered on **[TSim](https://sim.theoric.com)** without physical GPUs in the optimization loop and verified end-to-end on physical **NVIDIA H200** in both **`vLLM 0.35.0`** and **`SGLang 1.0.0`** with FULL CUDA graphs.
+Drop-in CUDA C++ **prefill & decode** kernels (`H200` / `H100` `sm_90a` and `B200` `sm_100a`, **`0` bytes stack frame / `0` register spills**) for **`Qwen/Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`), discovered on **[TSim](https://sim.theoric.com)** without physical GPUs in the optimization loop and verified end-to-end on physical **NVIDIA H200** & **NVIDIA B200** in both **`vLLM 0.35.0`** and **`SGLang 1.0.0`** with FULL CUDA graphs.
 
 ---
 
@@ -10,16 +10,17 @@ Drop-in CUDA C++ kernels (`H200` / `H100` `sm_90a` and `B200` `sm_100a`) for **`
 git clone https://github.com/theoriclabs/theoric-qwen38-modal.git
 cd theoric-qwen38-modal
 
-# Verify numerical parity (torch.testing.assert_close) + Cold-L2 & In-CUDAGraph speedups
-# against live vLLM 0.35.0 / FlashInfer / Triton kernels across B in {1, 8, 16}:
+# Verify zero-spill ptxas + numerical parity (torch.testing.assert_close) + Cold-L2 & In-Graph speedups
+# across Decode (B in {1, 8, 16}) AND Prefill (N in {128, 512, 2048, 4096}):
 modal run modal_quickstart.py              # NVIDIA H200 (sm_90a)
 modal run modal_quickstart.py --gpu B200   # NVIDIA B200 (sm_100a)
+modal run modal_quickstart.py --gpu BOTH   # Both H200 & B200 in one run
 ```
 
-Want to run the full 64-layer **`Qwen/Qwen3.8-27B` (`55.56 GB` BF16)** end-to-end A/B benchmark or spin up an OpenAI-compatible server?
+Want to run the full 64-layer **`Qwen/Qwen3.8-27B` (`55.56 GB` BF16)** end-to-end Prefill (TTFT) + Decode A/B benchmark or spin up an OpenAI-compatible server?
 
 ```bash
-# Full 64-layer Qwen/Qwen3.8-27B A/B throughput + greedy token parity on H200:
+# Full 64-layer Qwen/Qwen3.8-27B A/B prefill TTFT + decode throughput + greedy parity on H200:
 modal run modal_e2e_ab.py --framework vllm     # or --framework sglang | both
 
 # Live OpenAI-compatible Qwen/Qwen3.8-27B endpoint (vllm serve + prebuilt kernels):
@@ -44,6 +45,7 @@ image = (
     .run_commands("theoric-qwen38-precompile --arch sm_90a,sm_100a")
     .env({
         "THEORIC_QWEN38_PATCH": "1",
+        "THEORIC_QWEN38_PREFILL": "1",     # default in v0.4.0: accelerates prefill (N up to 2^31-1) + decode
         # Optional: "auto" (default: Hybrid + short-L 2-kernel) | "hybrid" | "all_fused"
         "THEORIC_QWEN38_FULL_ATTN": "auto",
     })
@@ -76,6 +78,40 @@ theoric_qwen38.patch_sglang()  # call once before sglang.Engine(...)
 | **`SGLang 1.0.0` (`B=16`)** | `928.97` | **`959.85`** | **`+3.32%`** | `15.878 ms` | **`15.345 ms`** | **`-533 µs`** |
 
 > **Why `-288` to `-533 µs/step` is `~27–49%` of the non-GEMM budget:** In BF16, `cuBLASLt` streaming `55.56 GB` of weights takes `~12.35 ms` (`90.4%` of the decode step) and `FlashAttn-3` takes `~0.21 ms` (`1.5%`), leaving `~1.08 ms` (`7.9%`) across all 462 non-GEMM kernel launches. Saving up to **`0.533 ms/step`** removes nearly half of all non-GEMM decode time while maintaining **`100%` (`4/4` prompts, `128/128` tokens)** exact greedy token parity in `vLLM 0.35.0`.
+
+### End-to-End 64-Layer Prefill / TTFT Latency & Throughput on Physical H200 (`v0.4.0`, Uncached `TP=1`)
+
+Measured with prefix/radix caching disabled (`enable_prefix_caching=False` / `disable_radix_cache=True`) and unique token IDs per trial so every measurement executes the full 64-layer prefill + first-token step:
+
+| Framework & Prompt `(B, N)` | Total Tokens | Stock TTFT (`ms`) | Theoric TTFT (`ms`) | **TTFT Saved** | Stock Prefill (`tok/s`) | Theoric Prefill (`tok/s`) | **Prefill Gain** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`SGLang 1.0.0` (`B=1, N=512`)** | `512` | `93.66` | **`89.81`** | **`-3.85 ms`** | `5,466.3` | **`5,701.0`** | **`+4.29%`** |
+| **`SGLang 1.0.0` (`B=1, N=2048`)** | `2,048` | `171.85` | **`170.30`** | **`-1.55 ms`** | `11,917.1` | **`12,026.1`** | **`+0.91%`** |
+| **`SGLang 1.0.0` (`B=1, N=4096`)** | `4,096` | `343.32` | **`340.21`** | **`-3.11 ms`** | `11,930.6` | **`12,039.6`** | **`+0.91%`** |
+| **`SGLang 1.0.0` (`B=4, N=2048`)** | `8,192` | `670.18` | **`665.57`** | **`-4.61 ms`** | `12,223.5` | **`12,308.3`** | **`+0.69%`** |
+| **`vLLM 0.35.0` (`B=1, N=512`)** | `512` | `69.14` | **`67.36`** | **`-1.78 ms`** | `7,405.6` | **`7,600.8`** | **`+2.64%`** |
+| **`vLLM 0.35.0` (`B=1, N=2048`)** | `2,048` | `170.35` | **`170.20`** | **`-0.15 ms`** | `12,022.6` | **`12,032.7`** | **`+0.08%`** |
+| **`vLLM 0.35.0` (`B=1, N=4096`)** | `4,096` | `337.96` | **`337.10`** | **`-0.86 ms`** | `12,119.9` | **`12,150.6`** | **`+0.25%`** |
+| **`vLLM 0.35.0` (`B=4, N=2048`)** | `8,192` | `663.78` | **`651.51`** | **`-12.27 ms`** | `12,341.4` | **`12,574.0`** | **`+1.88%`** |
+
+> **Long-Context Prefill → Decode Parity & Non-GEMM Share:** A `2,048`-token prefill followed by `32`-token greedy decode matches stock **`32/32` (`100%`) exact token IDs** in **both `vLLM 0.35.0` and `SGLang 1.0.0`**. At `N ≥ 2048`, Tensor Core `cuBLASLt` BF16 GEMMs (`2 × 27B × N` FLOPs at `~850 TFLOP/s`), `FlashAttn-3` varlen WGMMA, and `fla` `chunk_gated_delta_rule` WY chunks account for `~91–95%` of TTFT; across the remaining non-GEMM prefill budget, `v0.4.0` cuts 64-layer non-GEMM prefill latency by **`1.55×–3.16×` (`-8.40` to `-11.45 ms`) on H200** and **`2.00×–2.60×` (`-9.55` to `-16.26 ms`) on B200**.
+
+### Head-to-Head Prefill Kernel Latencies on Physical H200 (`sm_90a`) & B200 (`sm_100a`) (`v0.4.0`, Zero Spills)
+
+All prefill kernels compile with **`0` bytes stack frame, `0` bytes spill stores, `0` bytes spill loads** on both `sm_90a` and `sm_100a` and pass `torch.testing.assert_close` (including bit-exact `DS` and `SD` rolling `conv_state` updates on ragged `query_start_loc` batches):
+
+| Prefill Sub-Workload (`Calls/Prefill`) | Baseline Replaced | H200 Cold-L2 (`N=512` / `2048` / `4096`) | H200 In-Graph (`N=512` / `2048` / `4096`) | B200 Cold-L2 (`N=512` / `2048` / `4096`) | B200 In-Graph (`N=512` / `2048` / `4096`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`causal_conv1d_prefill_silu`** (`48×`) | `SGLang` / `vLLM` Triton `causal_conv1d_fn` (`strided [N, 16480]`, zero `.contiguous()`) | **`11.20×`** (`15.0 µs`) / **`5.47×`** (`38.3 µs`) / **`3.82×`** (`67.8 µs`) *(`11.99×` @ `128`)* | **`22.26×`** (`7.6 µs`) / **`5.98×`** (`33.7 µs`) / **`4.10×`** (`62.8 µs`) *(**`44.21×`** @ `128`)* | **`8.61×`** (`23.8 µs`) / **`6.27×`** (`35.9 µs`) / **`4.41×`** (`62.5 µs`) *(`8.89×` @ `128`)* | **`26.81×`** (`8.0 µs`) / **`9.02×`** (`25.7 µs`) / **`4.83×`** (`57.2 µs`) *(**`44.48×`** @ `128`)* |
+| **`qkv_rmsnorm_mrope_kvcache` Prefill** (`16×`) | `2→1` vs `fused_qk_rmsnorm_rope_gate` + `reshape_and_cache_flash` (writes `k_out` + paged `KV`) | **`2.36×`** (`21.5 µs`) / **`1.62×`** (`51.5 µs`) / **`1.57×`** (`99.8 µs`) *(`2.57×` @ `128`)* | **`1.62×`** (`11.6 µs`) / **`1.70×`** (`45.7 µs`) / **`1.58×`** (`95.6 µs`) | **`2.09×`** (`30.6 µs`) / **`1.47×`** (`48.1 µs`) / **`1.46×`** (`89.0 µs`) *(`2.11×` @ `128`)* | **`1.38×`** (`11.7 µs`) / **`1.58×`** (`40.8 µs`) / **`1.54×`** (`80.5 µs`) |
+| **`sliced_swiglu` Prefill** (`64×`) | `[N, 34816] → [N, 17408]` `blockIdx.x=tok` 2D grid vs `vLLM` C++ `silu_and_mul` | **`1.13×`** (`19.5 µs`) / **`1.14×`** (`56.3 µs`) / **`1.13×`** (`104.7 µs`) | **`1.27×`** (`13.6 µs`) / **`1.15×`** (`51.2 µs`) / **`1.13×`** (`99.5 µs`) *(`1.69×` @ `128`)* | **`1.64×`** (`16.5 µs`) / **`2.08×`** (`37.9 µs`) / **`2.13×`** (`68.6 µs`) | **`2.69×`** (`6.8 µs`) / **`2.29×`** (`32.2 µs`) / **`2.27×`** (`62.4 µs`) |
+| **`gdn_prefill_gating`** (`48×`) | `192`-thread (`96×` fewer CTAs, PTX `ex2`/`lg2`) vs `SGLang` Triton `fused_gdn_gating` | **`1.08×`** (`14.1 µs`) / **`1.17×`** (`11.3 µs`) / **`1.74×`** (`11.7 µs`) | **`1.13×`** (`3.2 µs`) / **`2.72×`** (`3.38 µs`) / **`4.76×`** (`3.49 µs`) | `1.01×` / **`1.05×`** (`22.1 µs`) / **`1.18×`** (`22.9 µs`) | `1.00×` / **`2.04×`** (`3.95 µs`) / **`3.70×`** (`3.95 µs`) |
+| **`gdn_prefill_post_conv_prep`** (`48×`) | 4-tok pipelined `Q/K` L2Norm + `V` split + gating vs `vLLM` Triton `fused_post_conv_prep` | **`1.70×`** (`21.3 µs`) / **`1.25×`** (`28.4 µs`) / **`1.06×`** (`49.5 µs`) *(`1.60×` @ `128`)* | `0.93×` / **`1.01×`** (`24.4 µs`) / **`1.05×`** (`45.3 µs`) | **`1.45×`** (`33.2 µs`) / **`1.41×`** (`36.2 µs`) / **`1.35×`** (`37.9 µs`) *(`1.48×` @ `128`)* | `1.00×` / `0.94×` / `0.95×` |
+| **`gdn_prefill_fused_conv_prep`** (`48×`) | `2→1` fused `conv1d + SiLU + L2Norm + gating` (adaptive vs `vLLM` C++ `DS` & Triton `SD`) | **`3.91×–7.16×`** vs `SD` fallback (`312.1 → 79.8 µs` @ `4096`); delegates to C++ on eager `DS` | **`1.32×`** @ `N=128` (`6.7 → 5.1 µs`); `1.00×` @ `N=512` | **`4.62×–6.06×`** vs `SD` fallback (`326.5 → 70.7 µs` @ `4096`); delegates to C++ on eager `DS` | **`1.29×`** @ `N=128` (`7.2 → 5.6 µs`); `0.99×` @ `N=512` |
+| **`rmsnorm_gated_silu` Prefill** (`48×`) | Strided 3D `Z` (`stride 16480`) vs `vLLM` Triton `fused_gdn_gated_rms_norm` | **`1.78×`** (`11.2 µs`) / `0.98×` (`26.1 µs`) / `0.98×` (`45.2 µs`) *(**`2.10×`** @ `128`)* | **`1.93×`** (`4.86 µs`) / `0.97×` / `0.98×` *(**`2.04×`** @ `128`)* | **`1.73×`** (`16.9 µs`) / **`1.29×`** (`22.2 µs`) / `0.95×` *(**`1.73×`** @ `128`)* | **`1.78×`** (`4.76 µs`) / **`1.15×`** (`13.4 µs`) / `0.99×` *(**`1.90×`** @ `128`)* |
+| **`rmsnorm1_inplace` + `attn_sigmoid_gate`** (`129×` + `16×`) | FlashInfer `gemma_fused_add_rmsnorm` (`D=5120`) + Triton `fused_sigmoid_gate_mul` (`D=6144`) | `rmsnorm1`: **`1.02×–1.05×`**; `gate`: **`1.25×`** (`512`) / **`1.04×`** (`4096`, **`1.67×`** @ `128`) | `rmsnorm1`: **`1.15×`** (`128`), **`1.02×`** (`4096`); `gate`: **`1.02×–1.11×`** | `rmsnorm1`: **`1.06×–1.11×`**; `gate`: **`1.56×`** (`512`) / **`1.24×`** (`2048`) / **`1.07×`** (`4096`) | `rmsnorm1`: **`1.14×`** (`128`), **`1.07×`** (`2048`); `gate`: **`1.12×–1.34×`** |
+| **64-Layer Non-GEMM Total (`SGLang` Path)** | All `369` non-GEMM prefill launches (`Cold-L2`) | **`2.66×`** (`13.57 → 5.10 ms`) / **`1.80×`** (`21.25 → 11.79 ms`) / **`1.55×`** (`32.40 → 20.95 ms`, **`-11.45 ms`**) | *(`3.16×`, `12.29 → 3.89 ms`, **`-8.40 ms`** @ `N=128`)* | **`2.60×`** (`17.44 → 6.70 ms`) / **`2.29×`** (`22.61 → 9.86 ms`) / **`2.00×`** (`32.56 → 16.30 ms`, **`-16.26 ms`**) | *(`2.47×`, `16.04 → 6.49 ms`, **`-9.55 ms`** @ `N=128`)* |
+| **64-Layer Non-GEMM Total (`vLLM` Path)** | All `321` non-GEMM prefill launches (`Cold-L2`, adaptive `DS`/`SD`) | **`1.08×`** (`5.57 → 5.13 ms`) / **`1.08×`** (`12.42 → 11.54 ms`) / **`1.06×`** (`22.17 → 20.97 ms`; **`1.62×` / `-12.99 ms` on `SD`**) | *(`1.15×`, `4.46 → 3.89 ms` @ `N=128`)* | **`1.20×`** (`7.69 → 6.42 ms`) / **`1.33×`** (`12.21 → 9.21 ms`) / **`1.31×`** (`20.46 → 15.60 ms`, **`-4.86 ms`**; **`2.16×` / `-18.11 ms` on `SD`**) | *(`1.03×` @ `N=128`)* |
 
 ### 16-Layer Full-Attention (`Qwen3NextAttention`, `24Q / 4KV` `6:1` GQA, `D = 256`) Pipeline
 
@@ -128,13 +164,13 @@ theoric_qwen38.patch_sglang()  # call once before sglang.Engine(...)
 - **Activations, weights, `dt_bias [48]`, conv1d rolling state `[slots, 10240, 3]` / `[slots, 3, 10240]`:** `torch.bfloat16` I/O with IEEE-754 `float32` internal accumulation.
 - **Gated DeltaNet recurrent state `[slots, 48, 128, 128]` (`3.0 MiB/slot/layer`) & `A_log [48]`:** `torch.float32` (`mamba_ssm_dtype: "float32"`).
 - **MRoPE `cos_sin_cache` & `positions`:** Supports both `bfloat16` (`vLLM`) and `float32` (`SGLang`) `cos_sin_cache`, `int32`/`int64` 1D & 2D `[3, B]` `positions`, `1`-indexed (`vLLM` `NULL_BLOCK_ID=0`) and `0`-indexed (`SGLang` `PAD_SLOT_ID=-1`) state slots.
-- **Automatic Fallback Safety:** Every patched op checks exact shapes, strides, and `BF16`/`FP32` dtypes and transparently falls back to stock `vLLM`/`SGLang` for prefill (`num_tokens > 64`), TP `> 1`, or FP8-quantized epilogues.
+- **Automatic Fallback Safety:** `v0.4.0` accelerates **both Prefill (`THEORIC_QWEN38_PREFILL=1` default, scaling up to `2^31 - 1` tokens) and Decode (`THEORIC_QWEN38_FULL_ATTN=auto`)**. Every patched op checks exact shapes, strides, and `BF16`/`FP32` dtypes and transparently falls back to stock `vLLM`/`SGLang` for `TP > 1`, speculative tree verification, or FP8-quantized epilogues (`THEORIC_QWEN38_PREFILL=0` disables prefill hooks if desired).
 
 ---
 
 ## 5. How These Kernels Were Discovered Without GPUs (`tsim_search/`)
 
-All 11 CUDA kernel families (`31` `extern "C" __global__` entrypoints in [`theoric_qwen38/csrc/qwen38_27b_kernels.cu`](./theoric_qwen38/csrc/qwen38_27b_kernels.cu)) were discovered, numerically verified (`verify_and_time` + corrupted-output negative controls), and variant-ranked on CPU using **[TSim](https://sim.theoric.com)** (`https://api.sim.theoric.com`) — achieving **`44/44` (`100.0%`) bit-exact output `SHA-256` parity** and **`Spearman ρ = 1.000` (`0.00%` variant-selection regret)** when transferred to physical NVIDIA H200 `32 ns` CUPTI timers.
+All 15 CUDA decode & prefill kernel families (`37` `extern "C" __global__` entrypoints in [`theoric_qwen38/csrc/qwen38_27b_kernels.cu`](./theoric_qwen38/csrc/qwen38_27b_kernels.cu)) were discovered, numerically verified (`verify_and_time` + corrupted-output negative controls), and variant-ranked on CPU using **[TSim](https://sim.theoric.com)** (`https://api.sim.theoric.com`) — achieving **`44/44` (`100.0%`) bit-exact output `SHA-256` parity** and **`Spearman ρ = 1.000` (`0.00%` variant-selection regret)** when transferred to physical NVIDIA H200 `32 ns` CUPTI timers.
 
 See [`tsim_search/README.md`](./tsim_search/README.md) for the full 4-stage methodology, white-box SASS stall attribution, and zero-GPU scripts (`Python stdlib only`, `CUDA_VISIBLE_DEVICES=""`):
 

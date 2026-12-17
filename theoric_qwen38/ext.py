@@ -138,9 +138,13 @@ _PATCH_STATS: dict[str, int] = {
     "rmsnorm1": 0,
     "rmsnorm3": 0,
     "causal_conv1d": 0,
+    "causal_conv1d_prefill": 0,
     "gated_delta_rule": 0,
     "rmsnorm_gated_silu": 0,
     "gdn_fused_superkernel": 0,
+    "gdn_prefill_fused_conv_prep": 0,
+    "gdn_prefill_post_conv_prep": 0,
+    "gdn_prefill_gating": 0,
     "qk_rmsnorm_mrope_gate": 0,
     "qkv_rmsnorm_mrope_kvcache": 0,
     "paged_gqa_decode_gated": 0,
@@ -279,6 +283,7 @@ void qwen38_qk_rmsnorm_mrope_g14_b64(const __nv_bfloat16*, const __nv_bfloat16*,
 void qwen38_qk_rmsnorm_mrope_g7_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const int64_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 void qwen38_swiglu_2d_g34_b64_v1(const __nv_bfloat16*, __nv_bfloat16*);
 void qwen38_swiglu_2d_g17_b128_v1(const __nv_bfloat16*, __nv_bfloat16*);
+void qwen38_swiglu_2d_prefill_b128(const __nv_bfloat16*, __nv_bfloat16*);
 void qwen38_sigmoid_gate_g6_b128_v1(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*);
 
 // Flexible live-framework entry points
@@ -293,12 +298,19 @@ void qwen38_conv1d_flex_g80_b64_c2(const __nv_bfloat16*, const __nv_bfloat16*, _
 void qwen38_qk_rmsnorm_mrope_flex_g14_b64(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
 void qwen38_qk_rmsnorm_mrope_flex_g7_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
 void qwen38_sigmoid_gate_flex_g6_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint64_t);
-void qwen38_qkv_mrope_kvcache_flex_g16_b64(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
-void qwen38_qkv_mrope_kvcache_flex_g8_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
-void qwen38_qkv_mrope_kvcache_flex_g4_b256(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
+void qwen38_sigmoid_gate_prefill_b128(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, uint64_t);
+void qwen38_qkv_mrope_kvcache_flex_g16_b64(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
+void qwen38_qkv_mrope_kvcache_flex_g8_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
+void qwen38_qkv_mrope_kvcache_flex_g4_b256(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
 void qwen38_gqa6_d256_flex_1split_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t);
 void qwen38_gqa6_d256_flex_1split_b256(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, const __nv_bfloat16*, __nv_bfloat16*, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t);
 void qwen38_gqa6_d256_flex_atomic_splitk_b128(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, const __nv_bfloat16*, __nv_bfloat16*, float*, float*, uint32_t*, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t);
+
+// Prefill entry points
+void qwen38_causal_conv1d_prefill_silu(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const void*, const void*, const void*, __nv_bfloat16*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, int32_t, int32_t, uint32_t);
+void qwen38_gdn_prefill_fused_conv_prep(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const void*, const void*, const void*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const void*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, int32_t, int32_t);
+void qwen38_gdn_prefill_post_conv_prep(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const void*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, float*, float*, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
+void qwen38_gdn_prefill_gating(const float*, const __nv_bfloat16*, const __nv_bfloat16*, const void*, float*, float*, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, float, float);
 }
 
 static inline const __nv_bfloat16* bf16_ptr(const torch::Tensor& t) {
@@ -550,7 +562,7 @@ void launch_rmsnorm_gated_silu(torch::Tensor in_o, torch::Tensor w, torch::Tenso
     uint32_t rows_arg = total_rows;
     float eps_f = static_cast<float>(eps);
     void* kargs[] = {&po, &pw, &pz, &pout, &zs, &rows_arg, &eps_f};
-    if (batch_b <= 8) {
+    if (batch_b <= 8 || batch_b > 64) {
         cudaLaunchKernel((const void*)qwen38_rmsnorm_gated_g6_b256, dim3((total_rows + 7) / 8, 1, 1), dim3(256, 1, 1), kargs, 0, stream);
     } else {
         cudaLaunchKernel((const void*)qwen38_rmsnorm_gated_g12_b128, dim3((total_rows + 3) / 4, 1, 1), dim3(128, 1, 1), kargs, 0, stream);
@@ -626,7 +638,8 @@ void launch_qk_rmsnorm_mrope_flex(torch::Tensor q_gate, torch::Tensor k_in,
 }
 
 void launch_qkv_mrope_kvcache_flex(torch::Tensor q_gate, torch::Tensor k_in, torch::Tensor v_in,
-                                   torch::Tensor q_out, torch::Tensor gate_out,
+                                   torch::Tensor q_out, c10::optional<torch::Tensor> k_out_opt,
+                                   torch::Tensor gate_out,
                                    torch::Tensor k_cache, torch::Tensor v_cache,
                                    torch::Tensor wq, torch::Tensor wk,
                                    torch::Tensor cos_sin, torch::Tensor positions,
@@ -638,6 +651,8 @@ void launch_qkv_mrope_kvcache_flex(torch::Tensor q_gate, torch::Tensor k_in, tor
     const __nv_bfloat16* pki = bf16_ptr(k_in);
     const __nv_bfloat16* pvi = bf16_ptr(v_in);
     __nv_bfloat16* pqo = bf16_mut_ptr(q_out);
+    const bool has_ko = k_out_opt.has_value();
+    __nv_bfloat16* pko = has_ko ? bf16_mut_ptr(k_out_opt.value()) : nullptr;
     __nv_bfloat16* pgo = bf16_mut_ptr(gate_out);
     __nv_bfloat16* pkc = bf16_mut_ptr(k_cache);
     __nv_bfloat16* pvc = bf16_mut_ptr(v_cache);
@@ -650,6 +665,7 @@ void launch_qkv_mrope_kvcache_flex(torch::Tensor q_gate, torch::Tensor k_in, tor
     uint32_t kis = static_cast<uint32_t>(k_in.stride(0));
     uint32_t vis = static_cast<uint32_t>(v_in.stride(0));
     uint32_t qos = static_cast<uint32_t>(q_out.stride(0));
+    uint32_t kos = has_ko ? static_cast<uint32_t>(k_out_opt.value().stride(0)) : 1024u;
     uint32_t gos = static_cast<uint32_t>(gate_out.stride(0));
     uint64_t kv_bs = static_cast<uint64_t>(k_cache.stride(0));
     uint64_t kv_ss = static_cast<uint64_t>(k_cache.stride(1));
@@ -663,8 +679,8 @@ void launch_qkv_mrope_kvcache_flex(torch::Tensor q_gate, torch::Tensor k_in, tor
     uint32_t si32 = static_cast<uint32_t>(slot_mapping.scalar_type() == at::kInt ? 1u : 0u);
     float eps_f = static_cast<float>(eps);
     void* kargs[] = {
-        &pqg, &pki, &pvi, &pqo, &pgo, &pkc, &pvc, &pwq, &pwk, &pcs, &ppos, &pslots,
-        &qgs, &kis, &vis, &qos, &gos, &kv_bs, &kv_ss, &kv_hs, &blk_sz,
+        &pqg, &pki, &pvi, &pqo, &pko, &pgo, &pkc, &pvc, &pwq, &pwk, &pcs, &ppos, &pslots,
+        &qgs, &kis, &vis, &qos, &kos, &gos, &kv_bs, &kv_ss, &kv_hs, &blk_sz,
         &css, &psm, &n_slots, &pi32, &cf32, &si32, &eps_f
     };
     if (batch_b <= 4) {
@@ -735,8 +751,10 @@ void launch_sliced_swiglu(torch::Tensor gate_up, torch::Tensor out) {
     void* kargs[] = {&pgu, &po};
     if (batch_b <= 2) {
         cudaLaunchKernel((const void*)qwen38_swiglu_2d_g34_b64_v1, dim3(34, batch_b, 1), dim3(64, 1, 1), kargs, 0, stream);
-    } else {
+    } else if (batch_b <= 65535) {
         cudaLaunchKernel((const void*)qwen38_swiglu_2d_g17_b128_v1, dim3(17, batch_b, 1), dim3(128, 1, 1), kargs, 0, stream);
+    } else {
+        cudaLaunchKernel((const void*)qwen38_swiglu_2d_prefill_b128, dim3(batch_b, 17, 1), dim3(128, 1, 1), kargs, 0, stream);
     }
 }
 
@@ -760,7 +778,226 @@ void launch_sigmoid_gate_flex(torch::Tensor attn_out, torch::Tensor gate, torch:
     __nv_bfloat16* po = bf16_mut_ptr(out);
     uint64_t gs = static_cast<uint64_t>(gate_tok_stride);
     void* kargs[] = {&pa, &pg, &po, &gs};
-    cudaLaunchKernel((const void*)qwen38_sigmoid_gate_flex_g6_b128, dim3(6, batch_b, 1), dim3(128, 1, 1), kargs, 0, stream);
+    if (batch_b <= 65535) {
+        cudaLaunchKernel((const void*)qwen38_sigmoid_gate_flex_g6_b128, dim3(6, batch_b, 1), dim3(128, 1, 1), kargs, 0, stream);
+    } else {
+        cudaLaunchKernel((const void*)qwen38_sigmoid_gate_prefill_b128, dim3(batch_b, 6, 1), dim3(128, 1, 1), kargs, 0, stream);
+    }
+}
+
+void launch_causal_conv1d_prefill(
+    torch::Tensor x,
+    torch::Tensor w,
+    c10::optional<torch::Tensor> conv_state_opt,
+    torch::Tensor query_start_loc,
+    c10::optional<torch::Tensor> cache_indices_opt,
+    c10::optional<torch::Tensor> has_init_opt,
+    torch::Tensor out,
+    int64_t conv_dim_stride,
+    int64_t conv_tap_stride,
+    int64_t pad_slot_id,
+    int64_t null_block_id,
+    bool apply_silu
+) {
+    const uint32_t total_tokens = static_cast<uint32_t>(x.size(0));
+    const uint32_t num_seqs = query_start_loc.numel() > 0 ? static_cast<uint32_t>(query_start_loc.numel() - 1) : 0u;
+    if (total_tokens == 0u || num_seqs == 0u) return;
+    const uint32_t max_chunks = (total_tokens + 7u) / 8u + num_seqs;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    const __nv_bfloat16* px = bf16_ptr(x);
+    const __nv_bfloat16* pw = bf16_ptr(w);
+    const bool has_cs = conv_state_opt.has_value();
+    __nv_bfloat16* pcs = has_cs ? bf16_mut_ptr(conv_state_opt.value()) : nullptr;
+    const void* pqsl = query_start_loc.data_ptr();
+    const void* pci = cache_indices_opt.has_value() ? cache_indices_opt.value().data_ptr() : nullptr;
+    const void* phinit = has_init_opt.has_value() ? has_init_opt.value().data_ptr() : nullptr;
+    __nv_bfloat16* pout = bf16_mut_ptr(out);
+    uint64_t xs = static_cast<uint64_t>(x.stride(0));
+    uint64_t os = static_cast<uint64_t>(out.stride(0));
+    uint64_t css = has_cs ? static_cast<uint64_t>(conv_state_opt.value().stride(0)) : 0ULL;
+    uint64_t cds = static_cast<uint64_t>(conv_dim_stride);
+    uint64_t cts = static_cast<uint64_t>(conv_tap_stride);
+    uint32_t nseq = num_seqs;
+    uint32_t qsl_i32 = static_cast<uint32_t>(query_start_loc.scalar_type() == at::kInt ? 1u : 0u);
+    uint32_t ci_i32 = static_cast<uint32_t>(
+        (!cache_indices_opt.has_value() || cache_indices_opt.value().scalar_type() == at::kInt) ? 1u : 0u
+    );
+    uint32_t init_bytes = has_init_opt.has_value() ? static_cast<uint32_t>(has_init_opt.value().element_size()) : 0u;
+    int32_t pad_id = static_cast<int32_t>(pad_slot_id);
+    int32_t null_id = static_cast<int32_t>(null_block_id);
+    uint32_t silu_u32 = apply_silu ? 1u : 0u;
+    void* kargs[] = {
+        &px, &pw, &pcs, &pqsl, &pci, &phinit, &pout,
+        &xs, &os, &css, &cds, &cts, &nseq, &qsl_i32, &ci_i32, &init_bytes,
+        &pad_id, &null_id, &silu_u32
+    };
+    cudaLaunchKernel(
+        (const void*)qwen38_causal_conv1d_prefill_silu,
+        dim3(20, max_chunks, 1),
+        dim3(128, 1, 1),
+        kargs, 0, stream
+    );
+}
+
+void launch_gdn_prefill_fused_conv_prep(
+    torch::Tensor x,
+    torch::Tensor w,
+    torch::Tensor conv_state,
+    torch::Tensor query_start_loc,
+    c10::optional<torch::Tensor> cache_indices_opt,
+    c10::optional<torch::Tensor> has_init_opt,
+    torch::Tensor a,
+    torch::Tensor b_ten,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor q_out,
+    torch::Tensor k_out,
+    torch::Tensor v_out,
+    torch::Tensor g_out,
+    torch::Tensor beta_out,
+    int64_t conv_dim_stride,
+    int64_t conv_tap_stride,
+    bool output_g_exp,
+    double beta_scale,
+    int64_t pad_slot_id,
+    int64_t null_block_id
+) {
+    const uint32_t total_tokens = static_cast<uint32_t>(x.size(0));
+    const uint32_t num_seqs = query_start_loc.numel() > 0 ? static_cast<uint32_t>(query_start_loc.numel() - 1) : 0u;
+    if (total_tokens == 0u || num_seqs == 0u) return;
+    const uint32_t max_chunks = (total_tokens + 7u) / 8u + num_seqs;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    const __nv_bfloat16* px = bf16_ptr(x);
+    const __nv_bfloat16* pw = bf16_ptr(w);
+    __nv_bfloat16* pcs = bf16_mut_ptr(conv_state);
+    const void* pqsl = query_start_loc.data_ptr();
+    const void* pci = cache_indices_opt.has_value() ? cache_indices_opt.value().data_ptr() : nullptr;
+    const void* phinit = has_init_opt.has_value() ? has_init_opt.value().data_ptr() : nullptr;
+    const __nv_bfloat16* pa = bf16_ptr(a);
+    const __nv_bfloat16* pb = bf16_ptr(b_ten);
+    const float* palog = A_log.data_ptr<float>();
+    const void* pdt = dt_bias.data_ptr();
+    __nv_bfloat16* pq = bf16_mut_ptr(q_out);
+    __nv_bfloat16* pk = bf16_mut_ptr(k_out);
+    __nv_bfloat16* pv = bf16_mut_ptr(v_out);
+    float* pg = g_out.data_ptr<float>();
+    float* pbeta = beta_out.data_ptr<float>();
+    uint64_t xs = static_cast<uint64_t>(x.stride(0));
+    uint64_t as = static_cast<uint64_t>(a.stride(0));
+    uint64_t bs = static_cast<uint64_t>(b_ten.stride(0));
+    uint64_t css = static_cast<uint64_t>(conv_state.stride(0));
+    uint64_t cds = static_cast<uint64_t>(conv_dim_stride);
+    uint64_t cts = static_cast<uint64_t>(conv_tap_stride);
+    uint32_t nseq = num_seqs;
+    uint32_t qsl_i32 = static_cast<uint32_t>(query_start_loc.scalar_type() == at::kInt ? 1u : 0u);
+    uint32_t ci_i32 = static_cast<uint32_t>(
+        (!cache_indices_opt.has_value() || cache_indices_opt.value().scalar_type() == at::kInt) ? 1u : 0u
+    );
+    uint32_t init_bytes = has_init_opt.has_value() ? static_cast<uint32_t>(has_init_opt.value().element_size()) : 0u;
+    uint32_t dt_f32 = static_cast<uint32_t>(dt_bias.scalar_type() == at::kFloat ? 1u : 0u);
+    uint32_t gexp_u32 = output_g_exp ? 1u : 0u;
+    float bscale_f = static_cast<float>(beta_scale);
+    int32_t pad_id = static_cast<int32_t>(pad_slot_id);
+    int32_t null_id = static_cast<int32_t>(null_block_id);
+    void* kargs[] = {
+        &px, &pw, &pcs, &pqsl, &pci, &phinit, &pa, &pb, &palog, &pdt,
+        &pq, &pk, &pv, &pg, &pbeta,
+        &xs, &as, &bs, &css, &cds, &cts, &nseq, &qsl_i32, &ci_i32, &init_bytes,
+        &dt_f32, &gexp_u32, &bscale_f, &pad_id, &null_id
+    };
+    cudaLaunchKernel(
+        (const void*)qwen38_gdn_prefill_fused_conv_prep,
+        dim3(20, max_chunks, 1),
+        dim3(128, 1, 1),
+        kargs, 0, stream
+    );
+}
+
+void launch_gdn_prefill_post_conv_prep(
+    torch::Tensor conv_out,
+    torch::Tensor a,
+    torch::Tensor b_ten,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor q_out,
+    torch::Tensor k_out,
+    torch::Tensor v_out,
+    torch::Tensor g_out,
+    torch::Tensor beta_out,
+    bool apply_l2norm,
+    bool output_g_exp,
+    double beta_scale
+) {
+    const uint32_t total_tokens = static_cast<uint32_t>(conv_out.size(0));
+    if (total_tokens == 0u) return;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    const __nv_bfloat16* pconv = bf16_ptr(conv_out);
+    const __nv_bfloat16* pa = bf16_ptr(a);
+    const __nv_bfloat16* pb = bf16_ptr(b_ten);
+    const float* palog = A_log.data_ptr<float>();
+    const void* pdt = dt_bias.data_ptr();
+    __nv_bfloat16* pq = bf16_mut_ptr(q_out);
+    __nv_bfloat16* pk = bf16_mut_ptr(k_out);
+    __nv_bfloat16* pv = bf16_mut_ptr(v_out);
+    float* pg = g_out.data_ptr<float>();
+    float* pbeta = beta_out.data_ptr<float>();
+    uint64_t xs = static_cast<uint64_t>(conv_out.stride(0));
+    uint64_t as = static_cast<uint64_t>(a.stride(0));
+    uint64_t bs = static_cast<uint64_t>(b_ten.stride(0));
+    uint32_t ntok = total_tokens;
+    uint32_t l2_u32 = apply_l2norm ? 1u : 0u;
+    uint32_t dt_f32 = static_cast<uint32_t>(dt_bias.scalar_type() == at::kFloat ? 1u : 0u);
+    uint32_t gexp_u32 = output_g_exp ? 1u : 0u;
+    float bscale_f = static_cast<float>(beta_scale);
+    void* kargs[] = {
+        &pconv, &pa, &pb, &palog, &pdt, &pq, &pk, &pv, &pg, &pbeta,
+        &xs, &as, &bs, &ntok, &l2_u32, &dt_f32, &gexp_u32, &bscale_f
+    };
+    cudaLaunchKernel(
+        (const void*)qwen38_gdn_prefill_post_conv_prep,
+        dim3(16, (total_tokens + 7u) / 8u, 1),
+        dim3(128, 1, 1),
+        kargs, 0, stream
+    );
+}
+
+void launch_gdn_prefill_gating(
+    torch::Tensor A_log,
+    torch::Tensor a,
+    torch::Tensor b_ten,
+    torch::Tensor dt_bias,
+    torch::Tensor g_out,
+    torch::Tensor beta_out,
+    bool round_beta_bf16,
+    double softplus_beta,
+    double softplus_threshold
+) {
+    const uint32_t total_tokens = static_cast<uint32_t>(a.size(0));
+    if (total_tokens == 0u) return;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    const float* palog = A_log.data_ptr<float>();
+    const __nv_bfloat16* pa = bf16_ptr(a);
+    const __nv_bfloat16* pb = bf16_ptr(b_ten);
+    const void* pdt = dt_bias.data_ptr();
+    float* pg = g_out.data_ptr<float>();
+    float* pbeta = beta_out.data_ptr<float>();
+    uint64_t as = static_cast<uint64_t>(a.stride(0));
+    uint64_t bs = static_cast<uint64_t>(b_ten.stride(0));
+    uint32_t ntok = total_tokens;
+    uint32_t dt_f32 = static_cast<uint32_t>(dt_bias.scalar_type() == at::kFloat ? 1u : 0u);
+    uint32_t rb_u32 = round_beta_bf16 ? 1u : 0u;
+    float sp_b = static_cast<float>(softplus_beta);
+    float sp_th = static_cast<float>(softplus_threshold);
+    void* kargs[] = {
+        &palog, &pa, &pb, &pdt, &pg, &pbeta,
+        &as, &bs, &ntok, &dt_f32, &rb_u32, &sp_b, &sp_th
+    };
+    cudaLaunchKernel(
+        (const void*)qwen38_gdn_prefill_gating,
+        dim3((total_tokens + 15u) / 16u, 1, 1),
+        dim3(192, 1, 1),
+        kargs, 0, stream
+    );
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -782,6 +1019,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_sliced_swiglu", &launch_sliced_swiglu);
     m.def("launch_attn_sigmoid_gate", &launch_attn_sigmoid_gate);
     m.def("launch_sigmoid_gate_flex", &launch_sigmoid_gate_flex);
+    m.def("launch_causal_conv1d_prefill", &launch_causal_conv1d_prefill);
+    m.def("launch_gdn_prefill_fused_conv_prep", &launch_gdn_prefill_fused_conv_prep);
+    m.def("launch_gdn_prefill_post_conv_prep", &launch_gdn_prefill_post_conv_prep);
+    m.def("launch_gdn_prefill_gating", &launch_gdn_prefill_gating);
 }
 """
 
@@ -861,11 +1102,11 @@ def _prepare_cuda_build_paths(cuda_home: Optional[str]) -> tuple[list[str], list
 def _normalize_arch(arch: str) -> tuple[str, str]:
     a = arch.strip().lower().replace("-", "_")
     if a in ("sm_90a", "sm90a", "sm_90", "sm90", "9.0a", "9.0", "h200", "h100"):
-        return "-arch=sm_90a", "theoric_qwen38_27b_v3_sm90"
+        return "-arch=sm_90a", "theoric_qwen38_27b_v4_sm90"
     if a in ("sm_100a", "sm100a", "sm_100", "sm100", "10.0a", "10.0", "b200", "gb200"):
-        return "-arch=sm_100a", "theoric_qwen38_27b_v3_sm100"
+        return "-arch=sm_100a", "theoric_qwen38_27b_v4_sm100"
     clean = a.replace("sm_", "").replace("sm", "")
-    return f"-arch=sm_{clean}", f"theoric_qwen38_27b_v3_sm{clean}"
+    return f"-arch=sm_{clean}", f"theoric_qwen38_27b_v4_sm{clean}"
 
 
 def _load_prebuilt_so(mod_name: str, so_path: Path):
@@ -1277,7 +1518,7 @@ def _op_qkv_mrope_kvcache_flex(
     gate_out = torch.empty((batch_b, 6144), dtype=torch.bfloat16, device=q_gate.device)
     if batch_b > 0:
         get_ext().launch_qkv_mrope_kvcache_flex(
-            q_gate, k_in, v_in, q_out, gate_out, k_cache, v_cache, wq, wk, cos_sin, positions, slot_mapping, eps
+            q_gate, k_in, v_in, q_out, None, gate_out, k_cache, v_cache, wq, wk, cos_sin, positions, slot_mapping, eps
         )
     return q_out, gate_out
 
@@ -1300,6 +1541,237 @@ def _(
     q_out = torch.empty((batch_b, 6144), dtype=torch.bfloat16, device=q_gate.device)
     gate_out = torch.empty((batch_b, 6144), dtype=torch.bfloat16, device=q_gate.device)
     return q_out, gate_out
+
+
+@torch.library.custom_op("theoric_qwen38::qkv_mrope_kvcache_prefill_flex", mutates_args=("k_cache", "v_cache"))
+def _op_qkv_mrope_kvcache_prefill_flex(
+    q_gate: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch_b = q_gate.size(0)
+    q_out = torch.empty((batch_b, 6144), dtype=torch.bfloat16, device=q_gate.device)
+    k_out = torch.empty((batch_b, 1024), dtype=torch.bfloat16, device=q_gate.device)
+    gate_out = torch.empty((batch_b, 6144), dtype=torch.bfloat16, device=q_gate.device)
+    if batch_b > 0:
+        get_ext().launch_qkv_mrope_kvcache_flex(
+            q_gate, k_in, v_in, q_out, k_out, gate_out, k_cache, v_cache, wq, wk, cos_sin, positions, slot_mapping, eps
+        )
+    return q_out, k_out, gate_out
+
+
+@_op_qkv_mrope_kvcache_prefill_flex.register_fake
+def _(
+    q_gate: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch_b = q_gate.size(0)
+    q_out = torch.empty((batch_b, 6144), dtype=torch.bfloat16, device=q_gate.device)
+    k_out = torch.empty((batch_b, 1024), dtype=torch.bfloat16, device=q_gate.device)
+    gate_out = torch.empty((batch_b, 6144), dtype=torch.bfloat16, device=q_gate.device)
+    return q_out, k_out, gate_out
+
+
+@torch.library.custom_op("theoric_qwen38::conv1d_prefill_flex", mutates_args=("conv_state",))
+def _op_conv1d_prefill_flex(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: Optional[torch.Tensor],
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    has_initial_state: Optional[torch.Tensor],
+    conv_dim_stride: int,
+    conv_tap_stride: int,
+    pad_slot_id: int,
+    null_block_id: int,
+    apply_silu: bool,
+) -> torch.Tensor:
+    out = torch.empty((x.size(0), 10240), dtype=torch.bfloat16, device=x.device)
+    get_ext().launch_causal_conv1d_prefill(
+        x, weight, conv_state, query_start_loc, cache_indices, has_initial_state,
+        out, conv_dim_stride, conv_tap_stride, pad_slot_id, null_block_id, apply_silu
+    )
+    return out
+
+
+@_op_conv1d_prefill_flex.register_fake
+def _(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: Optional[torch.Tensor],
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    has_initial_state: Optional[torch.Tensor],
+    conv_dim_stride: int,
+    conv_tap_stride: int,
+    pad_slot_id: int,
+    null_block_id: int,
+    apply_silu: bool,
+) -> torch.Tensor:
+    return torch.empty((x.size(0), 10240), dtype=torch.bfloat16, device=x.device)
+
+
+@torch.library.custom_op("theoric_qwen38::gdn_prefill_fused_conv_prep", mutates_args=("conv_state",))
+def _op_gdn_prefill_fused_conv_prep(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    has_initial_state: Optional[torch.Tensor],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    conv_dim_stride: int,
+    conv_tap_stride: int,
+    output_g_exp: bool,
+    beta_scale: float,
+    pad_slot_id: int,
+    null_block_id: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = x.size(0)
+    q = torch.empty((n, 16, 128), dtype=torch.bfloat16, device=x.device)
+    k = torch.empty((n, 16, 128), dtype=torch.bfloat16, device=x.device)
+    v = torch.empty((n, 48, 128), dtype=torch.bfloat16, device=x.device)
+    g = torch.empty((n, 48), dtype=torch.float32, device=x.device)
+    beta = torch.empty((n, 48), dtype=torch.float32, device=x.device)
+    if n > 0 and query_start_loc.numel() > 1:
+        get_ext().launch_gdn_prefill_fused_conv_prep(
+            x, weight, conv_state, query_start_loc, cache_indices, has_initial_state,
+            a, b, A_log, dt_bias, q, k, v, g, beta,
+            conv_dim_stride, conv_tap_stride, output_g_exp, beta_scale, pad_slot_id, null_block_id
+        )
+    return q, k, v, g, beta
+
+
+@_op_gdn_prefill_fused_conv_prep.register_fake
+def _(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    has_initial_state: Optional[torch.Tensor],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    conv_dim_stride: int,
+    conv_tap_stride: int,
+    output_g_exp: bool,
+    beta_scale: float,
+    pad_slot_id: int,
+    null_block_id: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = x.size(0)
+    return (
+        torch.empty((n, 16, 128), dtype=torch.bfloat16, device=x.device),
+        torch.empty((n, 16, 128), dtype=torch.bfloat16, device=x.device),
+        torch.empty((n, 48, 128), dtype=torch.bfloat16, device=x.device),
+        torch.empty((n, 48), dtype=torch.float32, device=x.device),
+        torch.empty((n, 48), dtype=torch.float32, device=x.device),
+    )
+
+
+@torch.library.custom_op("theoric_qwen38::gdn_prefill_post_conv_prep", mutates_args=())
+def _op_gdn_prefill_post_conv_prep(
+    conv_out: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    apply_l2norm: bool,
+    output_g_exp: bool,
+    beta_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = conv_out.size(0)
+    q = torch.empty((n, 16, 128), dtype=torch.bfloat16, device=conv_out.device)
+    k = torch.empty((n, 16, 128), dtype=torch.bfloat16, device=conv_out.device)
+    v = torch.empty((n, 48, 128), dtype=torch.bfloat16, device=conv_out.device)
+    g = torch.empty((n, 48), dtype=torch.float32, device=conv_out.device)
+    beta = torch.empty((n, 48), dtype=torch.float32, device=conv_out.device)
+    if n > 0:
+        get_ext().launch_gdn_prefill_post_conv_prep(
+            conv_out, a, b, A_log, dt_bias, q, k, v, g, beta,
+            apply_l2norm, output_g_exp, beta_scale
+        )
+    return q, k, v, g, beta
+
+
+@_op_gdn_prefill_post_conv_prep.register_fake
+def _(
+    conv_out: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    apply_l2norm: bool,
+    output_g_exp: bool,
+    beta_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = conv_out.size(0)
+    return (
+        torch.empty((n, 16, 128), dtype=torch.bfloat16, device=conv_out.device),
+        torch.empty((n, 16, 128), dtype=torch.bfloat16, device=conv_out.device),
+        torch.empty((n, 48, 128), dtype=torch.bfloat16, device=conv_out.device),
+        torch.empty((n, 48), dtype=torch.float32, device=conv_out.device),
+        torch.empty((n, 48), dtype=torch.float32, device=conv_out.device),
+    )
+
+
+@torch.library.custom_op("theoric_qwen38::gdn_prefill_gating", mutates_args=())
+def _op_gdn_prefill_gating(
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    round_beta_bf16: bool,
+    softplus_beta: float,
+    softplus_threshold: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n = a.size(0)
+    g = torch.empty((1, n, 48), dtype=torch.float32, device=a.device)
+    beta_out = torch.empty((1, n, 48), dtype=torch.float32, device=b.device)
+    if n > 0:
+        get_ext().launch_gdn_prefill_gating(
+            A_log, a, b, dt_bias, g, beta_out, round_beta_bf16, softplus_beta, softplus_threshold
+        )
+    return g, beta_out
+
+
+@_op_gdn_prefill_gating.register_fake
+def _(
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    round_beta_bf16: bool,
+    softplus_beta: float,
+    softplus_threshold: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n = a.size(0)
+    return (
+        torch.empty((1, n, 48), dtype=torch.float32, device=a.device),
+        torch.empty((1, n, 48), dtype=torch.float32, device=b.device),
+    )
 
 
 @torch.library.custom_op("theoric_qwen38::paged_gqa_decode", mutates_args=("out",))
@@ -1476,16 +1948,114 @@ def qkv_rmsnorm_mrope_kvcache(
     v_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     eps: float = 1e-6,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_k: bool = False,
+):
     """Fused QK (1+w) RMSNorm + partial MRoPE [11,11,10] + gate split + direct paged KV-cache scatter.
 
-    Eliminates `reshape_and_cache_flash` (16 launches/tok) and the `k_out` HBM round-trip.
+    Eliminates `reshape_and_cache_flash` (16 launches/step). When `return_k=True` (prefill),
+    returns `(q_out, k_out, gate_out)` while simultaneously populating `(k_cache, v_cache)`.
     Supports arbitrary `block_size` (e.g. 1, 16, 64, 832) and 4D KV-cache strides `(num_blocks, block_size, 4, 256)`.
     """
     pos_arg = positions if positions.stride(-1) == 1 else positions.contiguous()
     slots_arg = slot_mapping if slot_mapping.is_contiguous() else slot_mapping.contiguous()
+    if return_k:
+        return _op_qkv_mrope_kvcache_prefill_flex(
+            q_gate, k_in, v_in, wq, wk, cos_sin_cache, pos_arg, k_cache, v_cache, slots_arg, float(eps)
+        )
     return _op_qkv_mrope_kvcache_flex(
         q_gate, k_in, v_in, wq, wk, cos_sin_cache, pos_arg, k_cache, v_cache, slots_arg, float(eps)
+    )
+
+
+def causal_conv1d_prefill_silu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: Optional[torch.Tensor],
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor] = None,
+    has_initial_state: Optional[torch.Tensor] = None,
+    pad_slot_id: int = -1,
+    null_block_id: int = -1,
+    apply_silu: bool = True,
+) -> torch.Tensor:
+    """Zero-sync race-free varlen Causal Conv1d + rolling state update + SiLU (`x`: `[N, 10240]`, strided or contiguous)."""
+    if conv_state is not None:
+        resolved = _resolve_conv_state_strides(conv_state)
+        if resolved is None:
+            raise ValueError(f"Unsupported conv_state shape/strides: {conv_state.shape}, {conv_state.stride()}")
+        cs_base, dim_s, tap_s = resolved
+    else:
+        cs_base, dim_s, tap_s = None, 3, 1
+    qsl = query_start_loc if query_start_loc.is_contiguous() else query_start_loc.contiguous()
+    ci = None if cache_indices is None else (cache_indices if cache_indices.is_contiguous() else cache_indices.contiguous())
+    hi = None if has_initial_state is None else (
+        has_initial_state if has_initial_state.is_contiguous() else has_initial_state.contiguous()
+    )
+    return _op_conv1d_prefill_flex(
+        x, weight, cs_base, qsl, ci, hi, dim_s, tap_s, int(pad_slot_id), int(null_block_id), bool(apply_silu)
+    )
+
+
+def gdn_prefill_fused_conv_prep(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    has_initial_state: Optional[torch.Tensor],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    output_g_exp: bool = False,
+    beta_scale: float = 1.0,
+    pad_slot_id: int = -1,
+    null_block_id: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """2-into-1 fused GDN prefill Causal Conv1d + SiLU + L2Norm(Q,K) + V split + FP32 gating + state update."""
+    resolved = _resolve_conv_state_strides(conv_state)
+    if resolved is None:
+        raise ValueError(f"Unsupported conv_state shape/strides: {conv_state.shape}, {conv_state.stride()}")
+    cs_base, dim_s, tap_s = resolved
+    qsl = query_start_loc if query_start_loc.is_contiguous() else query_start_loc.contiguous()
+    ci = None if cache_indices is None else (cache_indices if cache_indices.is_contiguous() else cache_indices.contiguous())
+    hi = None if has_initial_state is None else (
+        has_initial_state if has_initial_state.is_contiguous() else has_initial_state.contiguous()
+    )
+    return _op_gdn_prefill_fused_conv_prep(
+        x, weight, cs_base, qsl, ci, hi, a, b, A_log, dt_bias,
+        dim_s, tap_s, bool(output_g_exp), float(beta_scale), int(pad_slot_id), int(null_block_id)
+    )
+
+
+def gdn_prefill_post_conv_prep(
+    conv_output: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    apply_l2norm: bool = True,
+    output_g_exp: bool = False,
+    beta_scale: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Warp-per-head fused post-conv1d L2Norm(Q,K) + V split + FP32 (g, beta) gating (`[N, 10240]`)."""
+    return _op_gdn_prefill_post_conv_prep(
+        conv_output, a, b, A_log, dt_bias, bool(apply_l2norm), bool(output_g_exp), float(beta_scale)
+    )
+
+
+def gdn_prefill_gating(
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    beta: float = 1.0,
+    threshold: float = 20.0,
+    round_beta_bf16: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """48-head GDN prefill gating (`g`, `beta_output` of shape `(1, N, 48)` FP32; 96x fewer CTAs vs SGLang Triton)."""
+    return _op_gdn_prefill_gating(
+        A_log, a, b, dt_bias, bool(round_beta_bf16), float(beta), float(threshold)
     )
 
 
@@ -1625,27 +2195,35 @@ def install_vllm_qwen38_patch(
     use_fused_gdn_superkernel: bool = True,
     use_fused_qkv_kvcache: bool = True,
     full_attn_mode: Optional[str] = None,
+    enable_prefill: Optional[bool] = None,
     preload_ext: bool = True,
 ) -> dict[str, bool]:
-    """Patch vLLM's Qwen3.5 / Qwen3.8-27B decode operators in-process.
+    """Patch vLLM's Qwen3.5 / Qwen3.8-27B decode AND prefill operators in-process.
 
-    Covers all 8 sub-workloads, the 4-into-1 Gated DeltaNet super-kernel (with
-    silicon-calibrated B=1 2-kernel vs. B>=2 4->1 crossover), and the 16-layer
-    Full-Attention (`Qwen3NextAttention`) fusions:
-      - Target 1 (`use_fused_qkv_kvcache=True`): fuses `qk_rmsnorm_mrope_gate` +
-        `reshape_and_cache_flash` into 1 kernel (`-16` launches/tok, `-43..-54 us/tok`
-        across ALL context lengths L).
-      - Target 2 (`full_attn_mode="auto" | "hybrid" | "all_fused" | "off"`):
-        adaptive `6:1` GQA (`D=256`) self-resetting atomic Split-KV + sigmoid gate
-        (`32` launches/tok, `-47..-105 us/tok` at short/medium L).
+    Covers all decode sub-workloads, the 4-into-1 Gated DeltaNet decode super-kernel,
+    the 16-layer Full-Attention (`Qwen3NextAttention`) fusions, AND (when `enable_prefill=True`,
+    default `THEORIC_QWEN38_PREFILL=1`) all non-cuBLAS prefill sub-workloads:
+      - Uncapped 64-bit `RMSNorm` (`129x/prefill`), `SiluAndMul` (`64x/prefill`),
+        `fused_sigmoid_gate_mul` (`16x/prefill`), and `fused_gdn_gated_rms_norm` (`48x/prefill`)
+      - Prefill `qkv_rmsnorm_mrope_kvcache` (`16x/prefill`, fuses QK RMSNorm + MRoPE + gate split +
+        paged KV-cache scatter + `k_out` for FA3 varlen WGMMA, eliminating `reshape_and_cache_flash`)
+      - 2-into-1 fused GDN prefill `gdn_prefill_conv` (`48x/prefill`, supports both `DS` & `SD`
+        `conv_states`), plus varlen race-free `causal_conv1d_fn` & `fused_post_conv_prep`.
     """
     global _LAST_PATCHED_MAP
     if full_attn_mode is None:
         full_attn_mode = os.environ.get("THEORIC_QWEN38_FULL_ATTN", "auto")
+    if enable_prefill is None:
+        enable_prefill = os.environ.get("THEORIC_QWEN38_PREFILL", "1").strip().lower() not in (
+            "0", "false", "off", "no"
+        )
     os.environ.setdefault("THEORIC_QWEN38_PATCH", "vllm")
     patched: dict[str, bool] = {}
     if preload_ext and torch.cuda.is_available():
         get_ext()  # Load prebuilt .so (~15ms) or JIT build before engine/graph capture
+
+    def _tok_ok(n_tok: int) -> bool:
+        return (n_tok > 0) if enable_prefill else (0 < n_tok <= max_decode_tokens)
 
     # 1. RMSNorm: patch BOTH vllm.models.qwen3_5.nvidia.model.Qwen3_5RMSNorm AND GemmaRMSNorm
     def _patch_rmsnorm_cls(cls, label: str) -> None:
@@ -1659,7 +2237,7 @@ def install_vllm_qwen38_patch(
                 x.is_cuda
                 and x.dtype == torch.bfloat16
                 and x.shape[-1] == 5120
-                and 0 < (x.numel() // 5120) <= max_decode_tokens
+                and _tok_ok(x.numel() // 5120)
                 and x.is_contiguous()
                 and self.weight.dtype == torch.bfloat16
             ):
@@ -1702,7 +2280,7 @@ def install_vllm_qwen38_patch(
                     x.is_cuda
                     and x.dtype == torch.bfloat16
                     and x.shape[-1] == 34816
-                    and 0 < (x.numel() // 34816) <= max_decode_tokens
+                    and _tok_ok(x.numel() // 34816)
                     and x.is_contiguous()
                 ):
                     _record_stat("sliced_swiglu")
@@ -1752,7 +2330,7 @@ def install_vllm_qwen38_patch(
                 and head_dim == 256
                 and rotary_dim == 64
                 and norm_beta == 1.0
-                and 0 < q_gate.size(0) <= max_decode_tokens
+                and _tok_ok(q_gate.size(0))
                 and q_gate.stride(-1) == 1
                 and k.stride(-1) == 1
                 and cos_sin_cache.stride(-1) == 1
@@ -1802,7 +2380,7 @@ def install_vllm_qwen38_patch(
                 and x.ndim == 2
                 and x.shape == gate.shape
                 and x.shape[1] == 6144
-                and 0 < x.shape[0] <= max_decode_tokens
+                and _tok_ok(x.shape[0])
                 and x.is_contiguous()
                 and gate.stride(-1) == 1
             ):
@@ -1866,6 +2444,23 @@ def install_vllm_qwen38_patch(
                 vllm_fa_mod.reshape_and_cache_flash = _bypassable_rcf
                 vllm_fa_mod._theoric_rcf_bypass_patched = True
 
+            try:
+                from vllm.v1.attention.backends import flashinfer as vllm_fi_mod
+                if hasattr(vllm_fi_mod, "FlashInferImpl") and hasattr(
+                    vllm_fi_mod.FlashInferImpl, "do_kv_cache_update"
+                ) and not getattr(vllm_fi_mod.FlashInferImpl, "_theoric_kv_bypass_patched", False):
+                    _orig_fi_do_kv = vllm_fi_mod.FlashInferImpl.do_kv_cache_update
+
+                    def _bypassable_fi_do_kv(self, layer, key, value, kv_cache, slot_mapping):
+                        if _SKIP_VLLM_KV_CACHE_UPDATE:
+                            return None
+                        return _orig_fi_do_kv(self, layer, key, value, kv_cache, slot_mapping)
+
+                    vllm_fi_mod.FlashInferImpl.do_kv_cache_update = _bypassable_fi_do_kv
+                    vllm_fi_mod.FlashInferImpl._theoric_kv_bypass_patched = True
+            except Exception:
+                pass
+
             if hasattr(vllm_qnext, "Qwen3NextAttention") and not getattr(
                 vllm_qnext.Qwen3NextAttention, "_theoric_full_attn_patched", False
             ):
@@ -1878,9 +2473,10 @@ def install_vllm_qwen38_patch(
                         and hidden_states.is_cuda
                         and hidden_states.dtype == torch.bfloat16
                         and hidden_states.dim() == 2
-                        and 0 < hidden_states.size(0) <= max_decode_tokens
+                        and _tok_ok(hidden_states.size(0))
                         and not torch.compiler.is_compiling()
                         and getattr(self, "use_fused_qk_norm_rope_gate", False)
+                        and getattr(getattr(self.attn, "impl", None), "_theoric_kv_bypass_patched", False)
                         and self.num_heads == 24
                         and self.num_kv_heads == 4
                         and self.head_dim == 256
@@ -1918,10 +2514,18 @@ def install_vllm_qwen38_patch(
                             if (attn_meta is not None and slot_mapping is not None and kv_cache is not None)
                             else None
                         )
+                        num_toks = hidden_states.size(0)
+                        n_act = int(getattr(attn_meta, "num_actual_tokens", num_toks)) if attn_meta is not None else 0
+                        is_pure_decode = (
+                            attn_meta is not None and getattr(attn_meta, "max_query_len", 2) == 1
+                        )
                         if (
                             kv_pair is not None
+                            and 0 < n_act <= num_toks
                             and slot_mapping.dtype in (torch.int32, torch.int64)
                             and slot_mapping.is_contiguous()
+                            and slot_mapping.numel() >= n_act
+                            and (is_pure_decode or enable_prefill)
                         ):
                             key_cache, value_cache = kv_pair
                             qkv, _ = self.qkv_proj(hidden_states)
@@ -1936,27 +2540,41 @@ def install_vllm_qwen38_patch(
                                 )
                                 pos_arg = pos_use if pos_use.stride(-1) == 1 else pos_use.contiguous()
                                 _record_stat("qkv_rmsnorm_mrope_kvcache")
-                                q_out, gate_out = _op_qkv_mrope_kvcache_flex(
-                                    q_gate,
-                                    k_in,
-                                    v_in,
-                                    self.q_norm.weight,
-                                    self.k_norm.weight,
-                                    self.rotary_emb.cos_sin_cache,
-                                    pos_arg,
-                                    key_cache,
-                                    value_cache,
-                                    slot_mapping,
-                                    float(self.q_norm.variance_epsilon),
-                                )
+                                if is_pure_decode:
+                                    q_out, gate_out = _op_qkv_mrope_kvcache_flex(
+                                        q_gate,
+                                        k_in,
+                                        v_in,
+                                        self.q_norm.weight,
+                                        self.k_norm.weight,
+                                        self.rotary_emb.cos_sin_cache,
+                                        pos_arg,
+                                        key_cache,
+                                        value_cache,
+                                        slot_mapping,
+                                        float(self.q_norm.variance_epsilon),
+                                    )
+                                    k_for_attn = v_in
+                                else:
+                                    q_out, k_out, gate_out = _op_qkv_mrope_kvcache_prefill_flex(
+                                        q_gate,
+                                        k_in,
+                                        v_in,
+                                        self.q_norm.weight,
+                                        self.k_norm.weight,
+                                        self.rotary_emb.cos_sin_cache,
+                                        pos_arg,
+                                        key_cache,
+                                        value_cache,
+                                        slot_mapping,
+                                        float(self.q_norm.variance_epsilon),
+                                    )
+                                    k_for_attn = k_out
 
-                                num_toks = hidden_states.size(0)
-                                n_act = int(getattr(attn_meta, "num_actual_tokens", num_toks))
                                 seq_lens = getattr(attn_meta, "seq_lens", None)
                                 block_table = getattr(attn_meta, "block_table", None)
                                 can_custom_gqa = (
-                                    0 < n_act <= num_toks
-                                    and getattr(attn_meta, "max_query_len", 2) == 1
+                                    is_pure_decode
                                     and getattr(attn_meta, "causal", True) is True
                                     and getattr(self.attn, "sliding_window", None) is None
                                     and getattr(self.attn.impl, "dcp_world_size", 1) == 1
@@ -2002,7 +2620,7 @@ def install_vllm_qwen38_patch(
                                 else:
                                     _SKIP_VLLM_KV_CACHE_UPDATE = True
                                     try:
-                                        attn_output = self.attn(q_out, v_in, v_in)
+                                        attn_output = self.attn(q_out, k_for_attn, v_in)
                                     finally:
                                         _SKIP_VLLM_KV_CACHE_UPDATE = False
                                     _record_stat("attn_sigmoid_gate")
@@ -2098,6 +2716,266 @@ def install_vllm_qwen38_patch(
         vllm_cc1d.causal_conv1d_update = _fast_cc1d_update
         vllm_gdn.causal_conv1d_update = _fast_cc1d_update
         patched["causal_conv1d_update"] = True
+
+        # 5b. Prefill Causal Conv1d (`causal_conv1d_fn`), `gdn_prefill_conv`, and `fused_post_conv_prep`
+        if enable_prefill:
+            if hasattr(vllm_cc1d, "causal_conv1d_fn"):
+                _orig_vllm_cc1d_fn = vllm_cc1d.causal_conv1d_fn
+
+                def _fast_vllm_cc1d_fn(
+                    x: torch.Tensor,
+                    weight: torch.Tensor,
+                    bias: Optional[torch.Tensor],
+                    conv_states: torch.Tensor,
+                    query_start_loc: torch.Tensor,
+                    cache_indices: Optional[torch.Tensor] = None,
+                    has_initial_state: Optional[torch.Tensor] = None,
+                    activation: Optional[str | bool] = "silu",
+                    pad_slot_id: int = -1,
+                    null_block_id: int = 0,
+                    metadata=None,
+                    validate_data: bool = False,
+                ):
+                    act_ok = activation in (None, "silu", "swish", True, False)
+                    resolved = (
+                        _resolve_conv_state_strides(conv_states)
+                        if (
+                            conv_states is not None
+                            and bias is None
+                            and act_ok
+                            and query_start_loc is not None
+                            and x.is_cuda
+                            and x.dtype == torch.bfloat16
+                            and x.dim() == 2
+                            and x.size(0) == 10240
+                            and x.size(1) > 0
+                            and x.stride(0) == 1
+                            and weight.shape == (10240, 4)
+                            and weight.dtype == torch.bfloat16
+                            and weight.is_contiguous()
+                            and query_start_loc.dtype in (torch.int32, torch.int64)
+                            and ((x.size(1) + 7) // 8 + max(1, query_start_loc.numel() - 1)) <= 65535
+                            and (cache_indices is None or cache_indices.dtype in (torch.int32, torch.int64))
+                            and (
+                                has_initial_state is None
+                                or has_initial_state.dtype in (torch.bool, torch.uint8, torch.int32, torch.int64)
+                            )
+                        )
+                        else None
+                    )
+                    if resolved is not None:
+                        cs_base, dim_s, tap_s = resolved
+                        x_row = x.transpose(0, 1)
+                        qsl = query_start_loc if query_start_loc.is_contiguous() else query_start_loc.contiguous()
+                        ci = (
+                            None
+                            if cache_indices is None
+                            else (cache_indices if cache_indices.is_contiguous() else cache_indices.contiguous())
+                        )
+                        hi = (
+                            None
+                            if has_initial_state is None
+                            else (
+                                has_initial_state
+                                if has_initial_state.is_contiguous()
+                                else has_initial_state.contiguous()
+                            )
+                        )
+                        do_silu = activation in ("silu", "swish", True)
+                        _record_stat("causal_conv1d_prefill")
+                        out_row = _op_conv1d_prefill_flex(
+                            x_row, weight, cs_base, qsl, ci, hi,
+                            dim_s, tap_s, int(pad_slot_id), int(null_block_id), bool(do_silu)
+                        )
+                        return out_row.transpose(0, 1)
+                    return _orig_vllm_cc1d_fn(
+                        x, weight, bias, conv_states, query_start_loc,
+                        cache_indices=cache_indices,
+                        has_initial_state=has_initial_state,
+                        activation=activation,
+                        pad_slot_id=pad_slot_id,
+                        null_block_id=null_block_id,
+                        metadata=metadata,
+                        validate_data=validate_data,
+                    )
+
+                vllm_cc1d.causal_conv1d_fn = _fast_vllm_cc1d_fn
+                if hasattr(vllm_gdn, "causal_conv1d_fn"):
+                    vllm_gdn.causal_conv1d_fn = _fast_vllm_cc1d_fn
+                patched["causal_conv1d_fn"] = True
+
+            try:
+                from vllm.model_executor.layers.mamba.ops import gdn_prefill_conv as vllm_gpc
+
+                _orig_gpc_sup = vllm_gpc.gdn_prefill_conv_supported
+                _orig_gpc_fn = vllm_gpc.gdn_prefill_conv
+
+                def _fast_gpc_supported(
+                    x: torch.Tensor,
+                    weight: torch.Tensor,
+                    conv_states: torch.Tensor,
+                    head_k_dim: int,
+                    head_v_dim: int,
+                ) -> bool:
+                    if (
+                        x.is_cuda
+                        and x.dim() == 2
+                        and x.size(1) == 10240
+                        and x.stride(1) == 1
+                        and x.dtype == torch.bfloat16
+                        and weight.dtype == torch.bfloat16
+                        and weight.shape == (10240, 4)
+                        and weight.is_contiguous()
+                        and head_k_dim == 128
+                        and head_v_dim == 128
+                        and _resolve_conv_state_strides(conv_states) is not None
+                    ):
+                        return True
+                    return _orig_gpc_sup(x, weight, conv_states, head_k_dim, head_v_dim)
+
+                def _fast_gpc_fn(
+                    x: torch.Tensor,
+                    weight: torch.Tensor,
+                    conv_states: torch.Tensor,
+                    query_start_loc: torch.Tensor,
+                    cache_indices: torch.Tensor,
+                    has_initial_state: torch.Tensor,
+                    a: torch.Tensor,
+                    b: torch.Tensor,
+                    A_log: torch.Tensor,
+                    dt_bias: torch.Tensor,
+                    num_k_heads: int,
+                    head_dim: int,
+                    output_g_exp: bool = False,
+                    beta_scale: float = 1.0,
+                    null_block_id: Optional[int] = 0,
+                ):
+                    resolved = _resolve_conv_state_strides(conv_states) if (
+                        num_k_heads == 16
+                        and head_dim == 128
+                        and x.is_cuda
+                        and x.dim() == 2
+                        and x.size(1) == 10240
+                        and x.stride(1) == 1
+                        and x.dtype == torch.bfloat16
+                        and weight.dtype == torch.bfloat16
+                        and weight.shape == (10240, 4)
+                        and weight.is_contiguous()
+                        and a.dtype == torch.bfloat16
+                        and b.dtype == torch.bfloat16
+                        and a.shape == (x.size(0), 48)
+                        and b.shape == (x.size(0), 48)
+                        and a.stride(1) == 1
+                        and b.stride(1) == 1
+                        and A_log.dtype == torch.float32
+                        and A_log.numel() == 48
+                        and dt_bias.dtype in (torch.bfloat16, torch.float32)
+                        and dt_bias.numel() == 48
+                        and query_start_loc.dtype in (torch.int32, torch.int64)
+                        and ((x.size(0) + 7) // 8 + max(1, query_start_loc.numel() - 1)) <= 65535
+                    ) else None
+                    if resolved is not None:
+                        # Zero-regret silicon crossover (`prefill_h200_b200_quickstart.json`):
+                        # - When stock `_orig_gpc_sup` is False (e.g. SD-transposed conv_states or unaligned view,
+                        #   where stock vLLM falls back to 2 Triton kernels), our 2->1 fused kernel wins 1.6x-7.2x across ALL N.
+                        # - When stock `_orig_gpc_sup` is True (DS contiguous), our kernel wins 1.32x inside CUDA graphs
+                        #   at N <= 256, while stock `torch.ops._C.gdn_prefill_conv` avoids Python custom_op dispatch overhead at N > 256.
+                        stock_ok = _orig_gpc_sup(x, weight, conv_states, 128, 128)
+                        if (not stock_ok) or (x.size(0) <= 256 and torch.cuda.is_current_stream_capturing()):
+                            cs_base, dim_s, tap_s = resolved
+                            qsl = query_start_loc if query_start_loc.is_contiguous() else query_start_loc.contiguous()
+                            ci = (
+                                None
+                                if cache_indices is None
+                                else (cache_indices if cache_indices.is_contiguous() else cache_indices.contiguous())
+                            )
+                            hi = (
+                                None
+                                if has_initial_state is None
+                                else (
+                                    has_initial_state
+                                    if has_initial_state.is_contiguous()
+                                    else has_initial_state.contiguous()
+                                )
+                            )
+                            nb_id = -1 if null_block_id is None else int(null_block_id)
+                            _record_stat("gdn_prefill_fused_conv_prep")
+                            return _op_gdn_prefill_fused_conv_prep(
+                                x, weight, cs_base, qsl, ci, hi, a, b, A_log, dt_bias,
+                                dim_s, tap_s, bool(output_g_exp), float(beta_scale), -1, nb_id
+                            )
+                    return _orig_gpc_fn(
+                        x, weight, conv_states, query_start_loc, cache_indices, has_initial_state,
+                        a, b, A_log, dt_bias, num_k_heads, head_dim,
+                        output_g_exp=output_g_exp, beta_scale=beta_scale, null_block_id=null_block_id,
+                    )
+
+                vllm_gpc.gdn_prefill_conv_supported = _fast_gpc_supported
+                vllm_gpc.gdn_prefill_conv = _fast_gpc_fn
+                if hasattr(vllm_gdn, "gdn_prefill_conv_supported"):
+                    vllm_gdn.gdn_prefill_conv_supported = _fast_gpc_supported
+                if hasattr(vllm_gdn, "gdn_prefill_conv"):
+                    vllm_gdn.gdn_prefill_conv = _fast_gpc_fn
+                patched["gdn_prefill_conv"] = True
+            except Exception:
+                patched["gdn_prefill_conv"] = False
+
+            try:
+                _orig_fpcp = getattr(vllm_gdn, "fused_post_conv_prep", None)
+                if _orig_fpcp is not None and not getattr(_orig_fpcp, "_theoric_patched", False):
+                    def _fast_fpcp(
+                        conv_output: torch.Tensor,
+                        a: torch.Tensor,
+                        b: torch.Tensor,
+                        A_log: torch.Tensor,
+                        dt_bias: torch.Tensor,
+                        num_k_heads: int,
+                        head_k_dim: int,
+                        head_v_dim: int,
+                        apply_l2norm: bool = True,
+                        output_g_exp: bool = False,
+                        beta_scale: float = 1.0,
+                    ):
+                        if (
+                            num_k_heads == 16
+                            and head_k_dim == 128
+                            and head_v_dim == 128
+                            and conv_output.is_cuda
+                            and conv_output.dtype == torch.bfloat16
+                            and conv_output.dim() == 2
+                            and conv_output.size(1) == 10240
+                            and conv_output.stride(1) == 1
+                            and ((conv_output.size(0) + 7) // 8) <= 65535
+                            and a.dtype == torch.bfloat16
+                            and b.dtype == torch.bfloat16
+                            and a.shape == (conv_output.size(0), 48)
+                            and b.shape == (conv_output.size(0), 48)
+                            and a.stride(1) == 1
+                            and b.stride(1) == 1
+                            and A_log.dtype == torch.float32
+                            and A_log.numel() == 48
+                            and dt_bias.dtype in (torch.bfloat16, torch.float32)
+                            and dt_bias.numel() == 48
+                        ):
+                            _record_stat("gdn_prefill_post_conv_prep")
+                            return _op_gdn_prefill_post_conv_prep(
+                                conv_output, a, b, A_log, dt_bias,
+                                bool(apply_l2norm), bool(output_g_exp), float(beta_scale)
+                            )
+                        return _orig_fpcp(
+                            conv_output=conv_output, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
+                            num_k_heads=num_k_heads, head_k_dim=head_k_dim, head_v_dim=head_v_dim,
+                            apply_l2norm=apply_l2norm, output_g_exp=output_g_exp, beta_scale=beta_scale,
+                        )
+
+                    _fast_fpcp._theoric_patched = True
+                    vllm_gdn.fused_post_conv_prep = _fast_fpcp
+                    fpcp_mod = sys.modules.get(_orig_fpcp.__module__)
+                    if fpcp_mod is not None and hasattr(fpcp_mod, "fused_post_conv_prep"):
+                        fpcp_mod.fused_post_conv_prep = _fast_fpcp
+                    patched["fused_post_conv_prep"] = True
+            except Exception:
+                patched["fused_post_conv_prep"] = False
     except Exception:
         patched["causal_conv1d_update"] = False
 
@@ -2131,13 +3009,17 @@ def install_vllm_qwen38_patch(
                 and z.dtype == torch.bfloat16
                 and weight.dtype == torch.bfloat16
                 and out.dtype == torch.bfloat16
-                and 0 < x.shape[0] <= max_decode_tokens
+                and _tok_ok(x.shape[0])
+                and x.numel() == x.shape[0] * 6144
+                and out.numel() == x.numel()
+                and z.numel() == x.numel()
                 and x.is_contiguous()
                 and out.is_contiguous()
                 and z.stride(-1) == 1
             ):
                 _record_stat("rmsnorm_gated_silu")
-                _op_rmsnorm_gated_inplace(x, weight, z, out, float(eps))
+                z_arg = z.view(-1, 6144) if z.is_contiguous() else z
+                _op_rmsnorm_gated_inplace(x, weight, z_arg, out, float(eps))
                 return
             return _orig_fggn(
                 x, z, weight, out, eps, num_v_heads, head_v_dim, norm_before_gate, activation, scale=scale
@@ -2166,7 +3048,7 @@ def install_vllm_qwen38_patch(
                     and z.dtype == torch.bfloat16
                     and x.shape[-1] == 128
                     and x.numel() % (48 * 128) == 0
-                    and 0 < (x.numel() // (48 * 128)) <= max_decode_tokens
+                    and _tok_ok(x.numel() // (48 * 128))
                     and x.is_contiguous()
                     and z.stride(-1) == 1
                 ):
@@ -2400,22 +3282,36 @@ def install_sglang_qwen38_patch(
     use_fused_gdn_superkernel: bool = True,
     use_fused_qkv_kvcache: bool = True,
     full_attn_mode: Optional[str] = None,
+    enable_prefill: Optional[bool] = None,
     preload_ext: bool = True,
 ) -> dict[str, bool]:
-    """Patch SGLang's Qwen3.5 / Qwen3.8-27B decode operators in-process.
+    """Patch SGLang's Qwen3.5 / Qwen3.8-27B decode AND prefill operators in-process.
 
     Call inside SGLang's worker process (or via `THEORIC_QWEN38_PATCH=1` `.pth` hook).
-    Safe for SGLang Decode CUDA Graphs (handles `PAD_SLOT_ID = -1` and valid slot `0`),
-    merged `[B, 16480]` `in_proj`, `B=1` vs `B>=2` GDN crossover, and Full-Attention
-    `qkv_rmsnorm_mrope_kvcache` (`save_kv_cache=False`) + adaptive `paged_gqa_decode`.
+    Safe for SGLang Decode CUDA Graphs (`PAD_SLOT_ID = -1`, valid slot `0`), merged `[N, 16480]`
+    `in_proj`, `B=1` vs `B>=2` GDN decode crossover, Full-Attention `qkv_rmsnorm_mrope_kvcache`
+    (`save_kv_cache=False`) + adaptive `paged_gqa_decode`, AND (when `enable_prefill=True`,
+    default `THEORIC_QWEN38_PREFILL=1`) all non-cuBLAS prefill sub-workloads:
+      - Uncapped `GemmaRMSNorm` (`129x/prefill`), `SiluAndMul` (`64x/prefill`),
+        `fused_sigmoid_mul` (`16x/prefill`), and strided-3D-`z` `Qwen3_5RMSNormGated` (`48x/prefill`)
+      - Prefill `qkv_rmsnorm_mrope_kvcache` (`16x/prefill`, `save_kv_cache=False`)
+      - Zero-transpose strided `GDNAttnBackend._convolve_prefill` + `causal_conv1d_fn` (`48x/prefill`)
+      - 48-head `fused_gdn_gating` (`48x/prefill`, 96x fewer CTAs vs stock Triton).
     """
     global _LAST_PATCHED_MAP
     if full_attn_mode is None:
         full_attn_mode = os.environ.get("THEORIC_QWEN38_FULL_ATTN", "auto")
+    if enable_prefill is None:
+        enable_prefill = os.environ.get("THEORIC_QWEN38_PREFILL", "1").strip().lower() not in (
+            "0", "false", "off", "no"
+        )
     os.environ.setdefault("THEORIC_QWEN38_PATCH", "sglang")
     patched: dict[str, bool] = {}
     if preload_ext and torch.cuda.is_available():
         get_ext()
+
+    def _tok_ok(n_tok: int) -> bool:
+        return (n_tok > 0) if enable_prefill else (0 < n_tok <= max_decode_tokens)
 
     # 1. GemmaRMSNorm (2-input in-place, 3-input fused `post_residual_addition`, and 1-input)
     try:
@@ -2436,7 +3332,7 @@ def install_sglang_qwen38_patch(
                     x.is_cuda
                     and x.dtype == torch.bfloat16
                     and x.shape[-1] == 5120
-                    and 0 < (x.numel() // 5120) <= max_decode_tokens
+                    and _tok_ok(x.numel() // 5120)
                     and x.is_contiguous()
                     and self.weight.dtype == torch.bfloat16
                 ):
@@ -2490,7 +3386,7 @@ def install_sglang_qwen38_patch(
                     x.is_cuda
                     and x.dtype == torch.bfloat16
                     and x.shape[-1] == 34816
-                    and 0 < (x.numel() // 34816) <= max_decode_tokens
+                    and _tok_ok(x.numel() // 34816)
                     and x.is_contiguous()
                 ):
                     _record_stat("sliced_swiglu")
@@ -2540,7 +3436,7 @@ def install_sglang_qwen38_patch(
                 and num_kv_heads == 4
                 and head_dim == 256
                 and rotary_dim == 64
-                and 0 < q_gate.size(0) <= max_decode_tokens
+                and _tok_ok(q_gate.size(0))
                 and q_gate.stride(-1) == 1
                 and k.stride(-1) == 1
                 and cos_sin_cache.stride(-1) == 1
@@ -2587,7 +3483,7 @@ def install_sglang_qwen38_patch(
                 and gate.dtype == torch.bfloat16
                 and attn_output.ndim == 2
                 and attn_output.shape[1] == 6144
-                and 0 < attn_output.shape[0] <= max_decode_tokens
+                and _tok_ok(attn_output.shape[0])
                 and attn_output.is_contiguous()
             ):
                 b_tok = attn_output.shape[0]
@@ -2634,13 +3530,24 @@ def install_sglang_qwen38_patch(
                 _orig_sgl_self_attn = sgl_q35.Qwen3_5AttentionDecoderLayer.self_attention
 
                 def _fast_sgl_self_attn(self, positions: torch.Tensor, hidden_states: torch.Tensor, forward_batch):
+                    is_dec = forward_batch.forward_mode.is_decode()
+                    is_ext_prefill = (
+                        enable_prefill
+                        and not is_dec
+                        and hasattr(forward_batch.forward_mode, "is_extend")
+                        and forward_batch.forward_mode.is_extend()
+                        and not forward_batch.forward_mode.is_target_verify()
+                        and not getattr(forward_batch.forward_mode, "is_draft_extend", lambda: False)()
+                        and getattr(forward_batch, "spec_info", None) is None
+                    )
                     if (
-                        forward_batch.forward_mode.is_decode()
-                        and isinstance(hidden_states, torch.Tensor)
+                        (
+                            (is_dec and isinstance(hidden_states, torch.Tensor) and 0 < hidden_states.shape[0] <= max_decode_tokens)
+                            or (is_ext_prefill and isinstance(hidden_states, torch.Tensor) and hidden_states.shape[0] > 0)
+                        )
                         and hidden_states.is_cuda
                         and hidden_states.dtype == torch.bfloat16
                         and hidden_states.dim() == 2
-                        and 0 < hidden_states.shape[0] <= max_decode_tokens
                         and getattr(self, "attn_output_gate", False)
                         and self.num_heads == 24
                         and self.num_kv_heads == 4
@@ -2671,6 +3578,7 @@ def install_sglang_qwen38_patch(
                             out_loc is not None
                             and out_loc.dtype in (torch.int32, torch.int64)
                             and out_loc.is_contiguous()
+                            and (is_dec or out_loc.numel() == hidden_states.shape[0])
                         ):
                             if fa_be is not None and hasattr(fa_be, "get_paged_mha_kv_cache"):
                                 try:
@@ -2711,24 +3619,41 @@ def install_sglang_qwen38_patch(
                                 pos_arg = positions if positions.stride(-1) == 1 else positions.contiguous()
                                 kc_scatter, vc_scatter = kv_pair
                                 _record_stat("qkv_rmsnorm_mrope_kvcache")
-                                q_out, gate_out = _op_qkv_mrope_kvcache_flex(
-                                    q_gate,
-                                    k_in,
-                                    v_in,
-                                    self.q_norm.weight.data,
-                                    self.k_norm.weight.data,
-                                    self.rotary_emb.cos_sin_cache,
-                                    pos_arg,
-                                    kc_scatter,
-                                    vc_scatter,
-                                    out_loc,
-                                    float(self.q_norm.variance_epsilon),
-                                )
+                                if is_dec:
+                                    q_out, gate_out = _op_qkv_mrope_kvcache_flex(
+                                        q_gate,
+                                        k_in,
+                                        v_in,
+                                        self.q_norm.weight.data,
+                                        self.k_norm.weight.data,
+                                        self.rotary_emb.cos_sin_cache,
+                                        pos_arg,
+                                        kc_scatter,
+                                        vc_scatter,
+                                        out_loc,
+                                        float(self.q_norm.variance_epsilon),
+                                    )
+                                    k_for_attn = v_in
+                                else:
+                                    q_out, k_out, gate_out = _op_qkv_mrope_kvcache_prefill_flex(
+                                        q_gate,
+                                        k_in,
+                                        v_in,
+                                        self.q_norm.weight.data,
+                                        self.k_norm.weight.data,
+                                        self.rotary_emb.cos_sin_cache,
+                                        pos_arg,
+                                        kc_scatter,
+                                        vc_scatter,
+                                        out_loc,
+                                        float(self.q_norm.variance_epsilon),
+                                    )
+                                    k_for_attn = k_out
 
-                                # Check Adaptive Best custom GQA decode eligibility
+                                # Check Adaptive Best custom GQA decode eligibility (decode only!)
                                 use_custom_gqa = False
                                 gqa_args = None
-                                if full_attn_mode.strip().lower() not in ("hybrid", "fa3"):
+                                if is_dec and full_attn_mode.strip().lower() not in ("hybrid", "fa3"):
                                     try:
                                         raw_be = _sgl_get_backend()
                                         fa_be = getattr(raw_be, "full_attn_backend", raw_be)
@@ -2783,7 +3708,7 @@ def install_sglang_qwen38_patch(
                                         float(self.scaling),
                                     )
                                 else:
-                                    attn_output = self.attn(q_out, v_in, v_in, forward_batch, save_kv_cache=False)
+                                    attn_output = self.attn(q_out, k_for_attn, v_in, forward_batch, save_kv_cache=False)
                                     _record_stat("attn_sigmoid_gate")
                                     _op_sigmoid_gate_inplace(attn_output, gate_out, gate_out.stride(0))
 
@@ -2849,6 +3774,277 @@ def install_sglang_qwen38_patch(
         sgl_cc1d.causal_conv1d_update = _fast_sgl_cc1d
         sgl_gdnb.causal_conv1d_update = _fast_sgl_cc1d
         patched["causal_conv1d_update"] = True
+
+        # 5b. SGLang Prefill GDN: `GDNAttnBackend._convolve_prefill`, `causal_conv1d_fn`, `fused_gdn_gating`, & `RMSNormGated`
+        if enable_prefill:
+            try:
+                if hasattr(sgl_gdnb, "GDNAttnBackend") and hasattr(
+                    sgl_gdnb.GDNAttnBackend, "_convolve_prefill"
+                ) and not getattr(sgl_gdnb.GDNAttnBackend, "_theoric_convolve_prefill_patched", False):
+                    _orig_sgl_conv_pf = sgl_gdnb.GDNAttnBackend._convolve_prefill
+
+                    def _fast_sgl_conv_pf(
+                        self,
+                        layer,
+                        forward_batch,
+                        mixed_qkv: torch.Tensor,
+                        conv_states: torch.Tensor,
+                        cache_indices: torch.Tensor,
+                    ) -> torch.Tensor:
+                        fmeta = getattr(self, "forward_metadata", None)
+                        qsl = getattr(fmeta, "query_start_loc", None) if fmeta is not None else None
+                        c_bt = getattr(fmeta, "conv_block_table", None) if fmeta is not None else None
+                        cw = getattr(layer, "conv_weights", None)
+                        act = getattr(layer, "activation", "silu")
+                        resolved = (
+                            _resolve_conv_state_strides(conv_states)
+                            if (
+                                c_bt is None
+                                and qsl is not None
+                                and getattr(layer, "bias", None) is None
+                                and act in (None, "silu", "swish", True, False)
+                                and isinstance(mixed_qkv, torch.Tensor)
+                                and mixed_qkv.is_cuda
+                                and mixed_qkv.dtype == torch.bfloat16
+                                and mixed_qkv.dim() == 2
+                                and mixed_qkv.size(0) > 0
+                                and mixed_qkv.size(1) == 10240
+                                and mixed_qkv.stride(1) == 1
+                                and isinstance(cw, torch.Tensor)
+                                and cw.shape == (10240, 4)
+                                and cw.dtype == torch.bfloat16
+                                and cw.is_contiguous()
+                                and qsl.dtype in (torch.int32, torch.int64)
+                                and ((mixed_qkv.size(0) + 7) // 8 + max(1, qsl.numel() - 1)) <= 65535
+                                and (cache_indices is None or cache_indices.dtype in (torch.int32, torch.int64))
+                            )
+                            else None
+                        )
+                        if resolved is not None:
+                            cs_base, dim_s, tap_s = resolved
+                            qsl_arg = qsl if qsl.is_contiguous() else qsl.contiguous()
+                            ci_arg = (
+                                None
+                                if cache_indices is None
+                                else (cache_indices if cache_indices.is_contiguous() else cache_indices.contiguous())
+                            )
+                            ext_pre = getattr(forward_batch, "extend_prefix_lens", None)
+                            hi_arg = (ext_pre > 0).contiguous() if isinstance(ext_pre, torch.Tensor) else None
+                            do_silu = act in ("silu", "swish", True)
+                            _record_stat("causal_conv1d_prefill")
+                            return _op_conv1d_prefill_flex(
+                                mixed_qkv, cw, cs_base, qsl_arg, ci_arg, hi_arg,
+                                dim_s, tap_s, -1, -1, bool(do_silu)
+                            )
+                        return _orig_sgl_conv_pf(self, layer, forward_batch, mixed_qkv, conv_states, cache_indices)
+
+                    sgl_gdnb.GDNAttnBackend._convolve_prefill = _fast_sgl_conv_pf
+                    sgl_gdnb.GDNAttnBackend._theoric_convolve_prefill_patched = True
+                    patched["GDNAttnBackend._convolve_prefill"] = True
+            except Exception:
+                patched["GDNAttnBackend._convolve_prefill"] = False
+
+            try:
+                from sglang.kernels.ops.mamba import causal_conv1d_triton as sgl_cc1d_triton
+
+                _orig_sgl_cc1d_fn = sgl_cc1d_triton.causal_conv1d_fn
+
+                def _fast_sgl_cc1d_fn(
+                    x: torch.Tensor,
+                    weight: torch.Tensor,
+                    bias: Optional[torch.Tensor] = None,
+                    query_start_loc: Optional[torch.Tensor] = None,
+                    cache_indices: Optional[torch.Tensor] = None,
+                    has_initial_state: Optional[torch.Tensor] = None,
+                    conv_states: Optional[torch.Tensor] = None,
+                    activation: Optional[str] = "silu",
+                    pad_slot_id: int = -1,
+                    **kwargs,
+                ):
+                    resolved = (
+                        _resolve_conv_state_strides(conv_states)
+                        if (
+                            "block_table" not in kwargs
+                            and conv_states is not None
+                            and bias is None
+                            and activation in (None, "silu", "swish", True, False)
+                            and query_start_loc is not None
+                            and x.is_cuda
+                            and x.dtype == torch.bfloat16
+                            and x.dim() == 2
+                            and x.size(0) == 10240
+                            and x.size(1) > 0
+                            and x.stride(0) == 1
+                            and weight.shape == (10240, 4)
+                            and weight.dtype == torch.bfloat16
+                            and weight.is_contiguous()
+                            and query_start_loc.dtype in (torch.int32, torch.int64)
+                            and ((x.size(1) + 7) // 8 + max(1, query_start_loc.numel() - 1)) <= 65535
+                            and (cache_indices is None or cache_indices.dtype in (torch.int32, torch.int64))
+                            and (
+                                has_initial_state is None
+                                or has_initial_state.dtype in (torch.bool, torch.uint8, torch.int32, torch.int64)
+                            )
+                        )
+                        else None
+                    )
+                    if resolved is not None:
+                        cs_base, dim_s, tap_s = resolved
+                        x_row = x.transpose(0, 1)
+                        qsl_arg = query_start_loc if query_start_loc.is_contiguous() else query_start_loc.contiguous()
+                        ci_arg = (
+                            None
+                            if cache_indices is None
+                            else (cache_indices if cache_indices.is_contiguous() else cache_indices.contiguous())
+                        )
+                        hi_arg = (
+                            None
+                            if has_initial_state is None
+                            else (
+                                has_initial_state
+                                if has_initial_state.is_contiguous()
+                                else has_initial_state.contiguous()
+                            )
+                        )
+                        do_silu = activation in ("silu", "swish", True)
+                        _record_stat("causal_conv1d_prefill")
+                        out_row = _op_conv1d_prefill_flex(
+                            x_row, weight, cs_base, qsl_arg, ci_arg, hi_arg,
+                            dim_s, tap_s, int(pad_slot_id), -1, bool(do_silu)
+                        )
+                        return out_row.transpose(0, 1)
+                    return _orig_sgl_cc1d_fn(
+                        x, weight, bias=bias, query_start_loc=query_start_loc,
+                        cache_indices=cache_indices, has_initial_state=has_initial_state,
+                        conv_states=conv_states, activation=activation, pad_slot_id=pad_slot_id, **kwargs,
+                    )
+
+                sgl_cc1d_triton.causal_conv1d_fn = _fast_sgl_cc1d_fn
+                if hasattr(sgl_cc1d, "causal_conv1d_fn"):
+                    sgl_cc1d.causal_conv1d_fn = _fast_sgl_cc1d_fn
+                if hasattr(sgl_gdnb, "causal_conv1d_fn"):
+                    sgl_gdnb.causal_conv1d_fn = _fast_sgl_cc1d_fn
+                if hasattr(sgl_gdnb, "causal_conv1d_fn_triton"):
+                    sgl_gdnb.causal_conv1d_fn_triton = _fast_sgl_cc1d_fn
+                patched["causal_conv1d_fn"] = True
+            except Exception:
+                patched["causal_conv1d_fn"] = False
+
+            try:
+                from sglang.kernels.ops.attention.linear import fused_gdn_gating as sgl_fgg
+                from sglang.srt.layers.attention.linear.kernels import gdn_triton as sgl_gdnt_mod
+
+                _orig_sgl_fgg = sgl_fgg.fused_gdn_gating
+
+                def _fast_sgl_fgg(
+                    A_log: torch.Tensor,
+                    a: torch.Tensor,
+                    b: torch.Tensor,
+                    dt_bias: torch.Tensor,
+                    beta: float = 1.0,
+                    threshold: float = 20.0,
+                ):
+                    if (
+                        a.is_cuda
+                        and a.dtype == torch.bfloat16
+                        and b.dtype == torch.bfloat16
+                        and a.dim() == 2
+                        and a.shape == b.shape
+                        and a.size(0) > 0
+                        and a.size(1) == 48
+                        and a.stride(1) == 1
+                        and b.stride(1) == 1
+                        and A_log.dtype == torch.float32
+                        and A_log.numel() == 48
+                        and dt_bias.dtype in (torch.bfloat16, torch.float32)
+                        and dt_bias.numel() == 48
+                    ):
+                        _record_stat("gdn_prefill_gating")
+                        return _op_gdn_prefill_gating(
+                            A_log, a, b, dt_bias, True, float(beta), float(threshold)
+                        )
+                    return _orig_sgl_fgg(A_log, a, b, dt_bias, beta=beta, threshold=threshold)
+
+                sgl_fgg.fused_gdn_gating = _fast_sgl_fgg
+                if hasattr(sgl_gdnb, "fused_gdn_gating"):
+                    sgl_gdnb.fused_gdn_gating = _fast_sgl_fgg
+                if hasattr(sgl_gdnt_mod, "fused_gdn_gating"):
+                    sgl_gdnt_mod.fused_gdn_gating = _fast_sgl_fgg
+                patched["fused_gdn_gating"] = True
+            except Exception:
+                patched["fused_gdn_gating"] = False
+
+            try:
+                from sglang.srt.models import qwen3_5 as sgl_q35_rng
+
+                rng_classes = []
+                if hasattr(sgl_q35_rng, "Qwen3_5RMSNormGated"):
+                    rng_classes.append(sgl_q35_rng.Qwen3_5RMSNormGated)
+                try:
+                    from sglang.srt.layers import layernorm as sgl_ln_rng
+                    if hasattr(sgl_ln_rng, "RMSNorm") and sgl_ln_rng.RMSNorm not in rng_classes:
+                        # Only patch BaseFusedOp RMSNorm that accepts `z=None` (gated norm)
+                        if "z" in inspect.signature(sgl_ln_rng.RMSNorm.forward_cuda).parameters:
+                            rng_classes.append(sgl_ln_rng.RMSNorm)
+                except Exception:
+                    pass
+
+                for rng_cls in rng_classes:
+                    if getattr(rng_cls, "_theoric_gated_rng_patched", False):
+                        continue
+                    _orig_rng_cuda = rng_cls.forward_cuda if hasattr(rng_cls, "forward_cuda") else rng_cls.forward
+
+                    def _make_fast_sgl_rng(_orig_fn):
+                        def _fast_sgl_rng(self, x: torch.Tensor, z: Optional[torch.Tensor] = None):
+                            if (
+                                z is not None
+                                and getattr(self, "bias", None) is None
+                                and getattr(self, "group_size", None) is None
+                                and getattr(self, "norm_before_gate", True) is True
+                                and getattr(self, "activation", "swish") in ("swish", "silu")
+                                and x.is_cuda
+                                and x.dtype == torch.bfloat16
+                                and z.dtype == torch.bfloat16
+                                and self.weight.dtype == torch.bfloat16
+                                and x.dim() == 2
+                                and x.size(1) == 128
+                                and x.size(0) > 0
+                                and x.size(0) % 48 == 0
+                                and _tok_ok(x.size(0) // 48)
+                                and x.is_contiguous()
+                                and z.numel() == x.numel()
+                            ):
+                                n_tok = x.size(0) // 48
+                                z_view = None
+                                if z.is_contiguous():
+                                    z_view = z.view(n_tok, 6144)
+                                elif (
+                                    z.dim() == 3
+                                    and z.shape == (n_tok, 48, 128)
+                                    and z.stride(1) == 128
+                                    and z.stride(2) == 1
+                                ):
+                                    z_view = z
+                                elif z.dim() == 2 and z.shape == (n_tok, 6144) and z.stride(1) == 1:
+                                    z_view = z
+                                if z_view is not None:
+                                    _record_stat("rmsnorm_gated_silu")
+                                    eps = float(getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6)))
+                                    out = torch.empty_like(x)
+                                    _op_rmsnorm_gated_inplace(x, self.weight.data, z_view, out, eps)
+                                    return out
+                            return _orig_fn(self, x, z=z)
+
+                        return _fast_sgl_rng
+
+                    fast_rng = _make_fast_sgl_rng(_orig_rng_cuda)
+                    if hasattr(rng_cls, "forward_cuda"):
+                        rng_cls.forward_cuda = fast_rng
+                    rng_cls.forward = fast_rng
+                    rng_cls._theoric_gated_rng_patched = True
+                patched["Qwen3_5RMSNormGated"] = bool(rng_classes)
+            except Exception:
+                patched["Qwen3_5RMSNormGated"] = False
     except Exception:
         patched["causal_conv1d_update"] = False
 

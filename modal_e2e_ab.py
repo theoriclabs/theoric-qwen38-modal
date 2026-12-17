@@ -94,12 +94,52 @@ def main():
     llm = LLM(
         model="Qwen/Qwen3.8-27B",
         dtype="bfloat16",
-        max_model_len=4096,
+        max_model_len=8192,
+        max_num_batched_tokens=8192,
+        enable_prefix_caching=False,
         gpu_memory_utilization=0.88,
         max_num_seqs=32,
     )
     outs = llm.generate(inp["prompts"], SamplingParams(temperature=0.0, max_tokens=128), use_tqdm=False)
     gens = [{"token_ids": list(o.outputs[0].token_ids), "text": o.outputs[0].text} for o in outs]
+
+    # Long-prompt (2048-token) prefill + 32-token greedy parity check
+    long_tok_ids = [1000 + ((k * 37) % 12000) for k in range(2048)]
+    long_out = llm.generate(
+        [{"prompt_token_ids": long_tok_ids}],
+        SamplingParams(temperature=0.0, max_tokens=32, ignore_eos=True),
+        use_tqdm=False,
+    )
+    long_gen_ids = list(long_out[0].outputs[0].token_ids)
+
+    # End-to-End Prefill / TTFT Benchmark (max_tokens=1, distinct uncached token IDs per trial!)
+    prefill = {}
+    sp_ttft = SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True)
+    for N, B_pf, trials in [(512, 1, 7), (2048, 1, 7), (4096, 1, 7), (2048, 4, 5)]:
+        # 2 warmup runs
+        for w_idx in range(2):
+            w_prompts = [
+                {"prompt_token_ids": [500 + w_idx * 31 + b_i, 900 + w_idx] + [1200 + ((k * 17 + b_i) % 10000) for k in range(N - 2)]}
+                for b_i in range(B_pf)
+            ]
+            llm.generate(w_prompts, sp_ttft, use_tqdm=False)
+        ttft_s = []
+        for tr in range(trials):
+            tr_prompts = [
+                {"prompt_token_ids": [2000 + tr * 53 + b_i, 3000 + tr] + [1200 + ((k * 23 + tr + b_i) % 10000) for k in range(N - 2)]}
+                for b_i in range(B_pf)
+            ]
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            llm.generate(tr_prompts, sp_ttft, use_tqdm=False)
+            torch.cuda.synchronize()
+            ttft_s.append(time.perf_counter() - t0)
+        med_s = statistics.median(ttft_s)
+        key = f"B={B_pf},N={N}"
+        prefill[key] = {
+            "ttft_ms": round(med_s * 1000.0, 2),
+            "prefill_tok_s": round((B_pf * N) / med_s, 1),
+        }
 
     tp = {}
     for B, gl, gs, trials in [(1, 256, 16, 5), (8, 256, 16, 5), (16, 128, 16, 5)]:
@@ -128,7 +168,7 @@ def main():
     if mode == "theoric":
         import theoric_qwen38
         stats = theoric_qwen38.get_patch_stats()
-    json.dump({"gens": gens, "tp": tp, "stats": stats}, open(out_path, "w"))
+    json.dump({"gens": gens, "long_gen_ids": long_gen_ids, "prefill": prefill, "tp": tp, "stats": stats}, open(out_path, "w"))
 
 if __name__ == "__main__":
     main()
@@ -154,7 +194,9 @@ def main():
         "model_path": "Qwen/Qwen3.8-27B",
         "dtype": "bfloat16",
         "tp_size": 1,
-        "context_length": 4096,
+        "context_length": 8192,
+        "chunked_prefill_size": 8192,
+        "disable_radix_cache": True,
         "mem_fraction_static": 0.84,
         "cuda_graph_max_bs_decode": 16,
         "disable_prefill_cuda_graph": True,
@@ -168,6 +210,37 @@ def main():
 
     outs = eng.generate(inp["prompts"], {"temperature": 0.0, "max_new_tokens": 128})
     gens = [{"token_ids": o.get("output_ids") or [], "text": o.get("text", "")} for o in outs]
+
+    # Long-prompt (2048-token) prefill + 32-token greedy parity check
+    long_tok_ids = [1000 + ((k * 37) % 12000) for k in range(2048)]
+    long_out = eng.generate(input_ids=[long_tok_ids], sampling_params={"temperature": 0.0, "max_new_tokens": 32, "ignore_eos": True})
+    long_gen_ids = list((long_out[0] if isinstance(long_out, list) else long_out).get("output_ids") or [])
+
+    # End-to-End Prefill / TTFT Benchmark (max_new_tokens=1, distinct uncached token IDs per trial!)
+    prefill = {}
+    sp_ttft = {"temperature": 0.0, "max_new_tokens": 1, "ignore_eos": True}
+    for N, B_pf, trials in [(512, 1, 7), (2048, 1, 7), (4096, 1, 7), (2048, 4, 5)]:
+        for w_idx in range(2):
+            w_ids = [
+                [500 + w_idx * 31 + b_i, 900 + w_idx] + [1200 + ((k * 17 + b_i) % 10000) for k in range(N - 2)]
+                for b_i in range(B_pf)
+            ]
+            eng.generate(input_ids=w_ids, sampling_params=sp_ttft)
+        ttft_s = []
+        for tr in range(trials):
+            tr_ids = [
+                [2000 + tr * 53 + b_i, 3000 + tr] + [1200 + ((k * 23 + tr + b_i) % 10000) for k in range(N - 2)]
+                for b_i in range(B_pf)
+            ]
+            t0 = time.perf_counter()
+            eng.generate(input_ids=tr_ids, sampling_params=sp_ttft)
+            ttft_s.append(time.perf_counter() - t0)
+        med_s = statistics.median(ttft_s)
+        key = f"B={B_pf},N={N}"
+        prefill[key] = {
+            "ttft_ms": round(med_s * 1000.0, 2),
+            "prefill_tok_s": round((B_pf * N) / med_s, 1),
+        }
 
     tp = {}
     for B, gl, gs, trials in [(1, 256, 16, 5), (8, 256, 16, 5), (16, 128, 16, 5)]:
@@ -194,7 +267,7 @@ def main():
         import glob
         for sp in sorted(glob.glob("/tmp/theoric_sgl_stats/worker_*.json")):
             sgl_stats.append(json.load(open(sp)))
-    json.dump({"gens": gens, "tp": tp, "stats": sgl_stats}, open(out_path, "w"))
+    json.dump({"gens": gens, "long_gen_ids": long_gen_ids, "prefill": prefill, "tp": tp, "stats": sgl_stats}, open(out_path, "w"))
 
 if __name__ == "__main__":
     main()
@@ -203,11 +276,35 @@ if __name__ == "__main__":
 
 def _print_summary(label: str, stock: dict, theoric: dict) -> dict:
     exact = sum(1 for a, b in zip(stock["gens"], theoric["gens"]) if a["text"] == b["text"])
+    long_match = (stock.get("long_gen_ids") == theoric.get("long_gen_ids"))
     print(f"\n==================== {label} Qwen/Qwen3.8-27B H200 Summary ====================")
     print(f"Greedy 128-token exact prompt matches: {exact}/{len(stock['gens'])}")
+    print(f"2048-token prefill -> 32-token greedy ID match: {long_match} ({len(theoric.get('long_gen_ids', []))} toks)")
     if theoric.get("stats"):
         print(f"Patched worker dispatch stats: {json.dumps(theoric['stats'])}")
-    print(f"{'Batch':>5s} | {'Stock E2E':>12s} | {'Theoric E2E':>12s} | {'E2E Gain':>9s} | {'Decode Step (Stock -> Ours)':>32s}")
+
+    prefill_rows = {}
+    if "prefill" in stock and "prefill" in theoric:
+        print(f"\n{'Prefill (B, N)':16s} | {'Stock TTFT':>12s} | {'Theoric TTFT':>12s} | {'TTFT Saved':>18s} | {'Prefill Throughput':>26s}")
+        print("-" * 96)
+        for p_key in stock["prefill"]:
+            sp, tp_d = stock["prefill"][p_key], theoric["prefill"][p_key]
+            saved_ms = sp["ttft_ms"] - tp_d["ttft_ms"]
+            gain_pct = (tp_d["prefill_tok_s"] / sp["prefill_tok_s"] - 1.0) * 100.0
+            prefill_rows[p_key] = {
+                "stock_ttft_ms": sp["ttft_ms"],
+                "theoric_ttft_ms": tp_d["ttft_ms"],
+                "saved_ttft_ms": round(saved_ms, 2),
+                "stock_prefill_tok_s": sp["prefill_tok_s"],
+                "theoric_prefill_tok_s": tp_d["prefill_tok_s"],
+                "prefill_gain_pct": round(gain_pct, 2),
+            }
+            print(
+                f"{p_key:16s} | {sp['ttft_ms']:9.2f} ms | {tp_d['ttft_ms']:9.2f} ms | "
+                f"{-saved_ms:+8.2f} ms ({gain_pct:+5.2f}%) | {sp['prefill_tok_s']:7.1f} -> {tp_d['prefill_tok_s']:7.1f} tok/s"
+            )
+
+    print(f"\n{'Batch':>5s} | {'Stock E2E':>12s} | {'Theoric E2E':>12s} | {'E2E Gain':>9s} | {'Decode Step (Stock -> Ours)':>32s}")
     print("-" * 82)
     rows = {}
     for b_key in stock["tp"]:
@@ -219,7 +316,13 @@ def _print_summary(label: str, stock: dict, theoric: dict) -> dict:
             f"B={b_key:>3s} | {s['e2e_tok_s']:8.2f} t/s | {t['e2e_tok_s']:8.2f} t/s | "
             f"{gain:+8.2f}% | {s['decode_step_ms']:6.3f} -> {t['decode_step_ms']:6.3f} ms ({-saved_us:+.0f} us)"
         )
-    return rows
+    return {
+        "exact_128_matches": f"{exact}/{len(stock['gens'])}",
+        "long_2048_match": long_match,
+        "prefill": prefill_rows,
+        "decode": rows,
+        "stats": theoric.get("stats"),
+    }
 
 
 @app.function(image=vllm_image, gpu="H200", volumes={"/hf-cache": hf_vol}, timeout=3600)
@@ -245,17 +348,19 @@ def ab_sglang() -> dict:
 
 
 @app.local_entrypoint()
-def main(framework: str = "both"):
+def main(framework: str = "both", out_json: str = ""):
     print("Ensuring Qwen/Qwen3.8-27B (55.56 GB BF16) is cached in Modal Volume...")
     prefetch_weights.remote()
     fw = framework.strip().lower()
     if fw == "both":
         c1, c2 = ab_vllm.spawn(), ab_sglang.spawn()
-        c1.get()
-        c2.get()
+        res = {"vllm": c1.get(), "sglang": c2.get()}
     elif fw == "vllm":
-        ab_vllm.remote()
+        res = {"vllm": ab_vllm.remote()}
     elif fw == "sglang":
-        ab_sglang.remote()
+        res = {"sglang": ab_sglang.remote()}
     else:
         raise ValueError(f"Unknown --framework {framework}; expected vllm|sglang|both")
+    if out_json:
+        Path(out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(f"\nSaved E2E A/B receipt to {out_json}")

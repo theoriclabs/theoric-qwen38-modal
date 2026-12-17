@@ -28,7 +28,7 @@ python3 tsim_search/discover_and_verify.py --live \
   --workload qkv_rmsnorm_mrope_kvcache,paged_gqa_decode \
   --gpu H200,B200 --batches 1,8 --seq-len 128
 
-# 2. Full 11-workload candidate search + corrupted-output negative control on H200 + B200
+# 2. Full 15-workload decode + prefill candidate search + corrupted-output negative control on H200 + B200
 python3 tsim_search/discover_and_verify.py --live --gpu H200,B200 --ledger search_results.jsonl
 ```
 
@@ -54,9 +54,14 @@ TSIM_API_KEY="tsim_..." python3 tsim_search/discover_and_verify.py --live \
 
 Tracing the 64-layer hybrid `Qwen/Qwen3.8-27B` decode graph (`48` Gated DeltaNet layers + `16` `24Q/4KV` `6:1` GQA Full-Attention layers, `hidden_size = 5120`, `intermediate_size = 17408`) isolated **462 non-cuBLAS launches/token** across 8 standalone TorchInductor / Triton / FlashInfer ops plus 3 cross-operator fusion boundaries:
 - **Tier 1 & Tier 2 (`48×` / `64×` / `16×`):** `rms_norm_1`, `rms_norm_3`, `gated_delta_rule`, `causal_conv1d`, `rmsnorm_gated_silu`, `qk_rmsnorm_mrope_gate`, `sliced_swiglu`, `attn_sigmoid_gate`, and the **4-into-1 GDN super-kernel** (`gdn_fused_superkernel`: `packed_ba + GDN FP32 recurrence + RMSNormGated + SiLU(Z)`).
-- **Full-Attention Cross-Boundary Fusions (`16×`, `v0.3.0`):**
-  - **Target 1 (`qkv_rmsnorm_mrope_kvcache`):** Fuses QK `(1+w)` RMSNorm + partial MRoPE `[11, 11, 10]` + gate de-interleave + paged `k_cache`/`v_cache` scatter into 1 barrier-free launch (`32` warps/token = `24` Q+Gate + `4` K→cache + `4` V→cache).
+- **Full-Attention Cross-Boundary Fusions (`16×`, `v0.3.0` / `v0.4.0`):**
+  - **Target 1 (`qkv_rmsnorm_mrope_kvcache`):** Fuses QK `(1+w)` RMSNorm + partial MRoPE `[11, 11, 10]` + gate de-interleave + paged `k_cache`/`v_cache` scatter (plus optional post-RoPE `k_out` on prefill) into 1 barrier-free launch (`32` warps/token = `24` Q+Gate + `4` K→cache + `4` V→cache).
   - **Target 2 (`paged_gqa_decode`):** Fuses `6:1` GQA (`24Q/4KV`, `D=256`) paged decode + self-resetting `atomicAdd`/`atomicExch` last-CTA Split-KV combine + `fast_sigmoid(gate)` into 1 launch.
+- **Prefill Kernels (`v0.4.0`, `N ∈ {128..4096+}`):**
+  - `causal_conv1d_prefill` (`qwen38_causal_conv1d_prefill_silu`, `48×/prefill`): Zero-sync varlen depthwise `conv1d + SiLU` over strided `[N, 16480]` views + race-free `local_chunk == 0` `DS`/`SD` `conv_state` update (`4` tokens × `uint2` register bursts).
+  - `gdn_prefill_fused_conv_prep` (`48×/prefill`) & `gdn_prefill_post_conv_prep` (`48×/prefill`): Fused `conv1d + SiLU + warp L2Norm(Q,K) + V split + 1-shot SIMD FP32 (g, beta)`.
+  - `gdn_prefill_gating` (`48×/prefill`): `100%`-active-lane `192`-thread (`4` tokens × `48` heads, `16` tokens/CTA = `96×` fewer CTAs than Triton `fused_gdn_gating`) zero-stack-frame PTX `ex2`/`lg2` softplus/sigmoid gating.
+  - `qwen38_swiglu_2d_prefill_b128` (`64×/prefill`) & `qwen38_sigmoid_gate_prefill_b128` (`16×/prefill`): `blockIdx.x = token` 2D grid scaling past `65,535` tokens.
 
 ### Stage 2 — White-Box SASS Bottleneck Attribution on TSim
 
@@ -87,6 +92,6 @@ Every candidate evaluation in [`discover_and_verify.py`](./discover_and_verify.p
 ## 3. Files in `tsim_search/`
 
 - [`discover_and_verify.py`](./discover_and_verify.py) — Zero-GPU TSim candidate sweep, negative-control verifier, offline ledger replay, and single-candidate JSONL autoresearch harness.
-- [`oracles.py`](./oracles.py) — Pure-Python IEEE-754 FP32 & RNE-BF16 deterministic input builders and reference oracles for all 11 `Qwen/Qwen3.8-27B` workloads.
+- [`oracles.py`](./oracles.py) — Pure-Python IEEE-754 FP32 & RNE-BF16 deterministic input builders and reference oracles for all 15 `Qwen/Qwen3.8-27B` decode & prefill workloads.
 - [`tsim_client.py`](./tsim_client.py) — Zero-dependency Seam 2 client for `https://api.sim.theoric.com` (`/v2/compile`, `/v2/blobs`, `/v2/evaluate`) and local `tsim-cli`.
 - [`receipts/tsim_sim_to_silicon_ledger.json`](./receipts/tsim_sim_to_silicon_ledger.json) — Distilled TSim (`H200` & `B200`) + physical `H200` CUPTI discovery and sim-to-silicon audit ledger.

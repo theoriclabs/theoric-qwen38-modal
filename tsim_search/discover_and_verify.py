@@ -3,9 +3,9 @@
 
 Shows the exact zero-GPU TSim (`https://sim.theoric.com` / `https://api.sim.theoric.com`) workflow
 used to discover, verify (`verify_and_time` + corrupted-output negative controls), profile white-box
-SASS warp stalls, and rank all 11 CUDA C++ kernel families (`31` kernel entrypoints) across calibrated
-NVIDIA Hopper H200 (`nvidia/h200_sxm`, `sm_90a`) and Blackwell B200 (`nvidia/b200_sxm`, `sm_100a`)
-virtual silicon — using Python stdlib only (`CUDA_VISIBLE_DEVICES=""`).
+SASS warp stalls, and rank all 15 CUDA C++ decode & prefill kernel families (`37` kernel entrypoints)
+across calibrated NVIDIA Hopper H200 (`nvidia/h200_sxm`, `sm_90a`) and Blackwell B200
+(`nvidia/b200_sxm`, `sm_100a`) virtual silicon — using Python stdlib only (`CUDA_VISIBLE_DEVICES=""`).
 
 Usage:
   # 1. Instant offline replay of the bundled TSim H200/B200 + physical H200 CUPTI discovery ledger
@@ -74,6 +74,10 @@ CALLS_PER_STEP: dict[str, int] = {
     "gdn_fused_superkernel": 48,
     "qkv_rmsnorm_mrope_kvcache": 16,
     "paged_gqa_decode": 16,
+    "causal_conv1d_prefill": 48,
+    "gdn_prefill_fused_conv_prep": 48,
+    "gdn_prefill_post_conv_prep": 48,
+    "gdn_prefill_gating": 48,
 }
 
 # Candidate search space inside `theoric_qwen38/csrc/qwen38_27b_kernels.cu`
@@ -102,6 +106,7 @@ CANDIDATE_VARIANTS: dict[str, list[dict[str, Any]]] = {
     "sliced_swiglu": [
         {"entry": "qwen38_swiglu_2d_g17_b128_v1", "block": [128, 1, 1], "grid_fn": lambda b, _l: [17, b, 1]},
         {"entry": "qwen38_swiglu_2d_g34_b64_v1", "block": [64, 1, 1], "grid_fn": lambda b, _l: [34, b, 1]},
+        {"entry": "qwen38_swiglu_2d_prefill_b128", "block": [128, 1, 1], "grid_fn": lambda b, _l: [b, 17, 1]},
     ],
     "attn_sigmoid_gate": [
         {"entry": "qwen38_sigmoid_gate_g6_b128_v1", "block": [128, 1, 1], "grid_fn": lambda b, _l: [6 * b, 1, 1]},
@@ -121,6 +126,34 @@ CANDIDATE_VARIANTS: dict[str, list[dict[str, Any]]] = {
         {"entry": "qwen38_gqa6_d256_flex_atomic_splitk_b128", "label": "atomic_splitk_s4_b128", "num_splits": 4, "block": [128, 1, 1], "grid_fn": lambda b, _l: [4, 4 * b, 1]},
         {"entry": "qwen38_gqa6_d256_flex_atomic_splitk_b128", "label": "atomic_splitk_s8_b128", "num_splits": 8, "block": [128, 1, 1], "grid_fn": lambda b, _l: [8, 4 * b, 1]},
     ],
+    "causal_conv1d_prefill": [
+        {
+            "entry": "qwen38_causal_conv1d_prefill_silu",
+            "block": [128, 1, 1],
+            "grid_fn": lambda b, l: [20, (b * max(l, 8) + 7) // 8 + b, 1],
+        },
+    ],
+    "gdn_prefill_fused_conv_prep": [
+        {
+            "entry": "qwen38_gdn_prefill_fused_conv_prep",
+            "block": [128, 1, 1],
+            "grid_fn": lambda b, l: [20, (b * max(l, 8) + 7) // 8 + b, 1],
+        },
+    ],
+    "gdn_prefill_post_conv_prep": [
+        {
+            "entry": "qwen38_gdn_prefill_post_conv_prep",
+            "block": [128, 1, 1],
+            "grid_fn": lambda b, l: [16, (b * max(l, 8) + 7) // 8, 1],
+        },
+    ],
+    "gdn_prefill_gating": [
+        {
+            "entry": "qwen38_gdn_prefill_gating",
+            "block": [192, 1, 1],
+            "grid_fn": lambda b, l: [(b * max(l, 8) + 15) // 16, 1, 1],
+        },
+    ],
 }
 
 
@@ -130,6 +163,7 @@ def build_fixture(
     batch_b: int,
     seq_len: int = 128,
     include_pad_slot: bool = False,
+    include_k_out: bool = False,
 ) -> dict[str, Any]:
     """Stage deterministic input tensors and compute pure-Python FP32/BF16 oracle outputs."""
 
@@ -357,7 +391,7 @@ def build_fixture(
         slots = struct.pack(f"<{batch_b}q", *slots_list)
         oracle = ref.oracle_qkv_rmsnorm_mrope_kvcache(
             qg, ki, vi, kc_init, vc_init, wq, wk, cs, pos, slots, batch_b,
-            block_size=block_size, pos_stride_m=pos_stride_m,
+            block_size=block_size, pos_stride_m=pos_stride_m, include_k_out=include_k_out,
         )
         buffers = {
             "q_gate": stage(qg, "bf16", [12288 * batch_b], "ro"),
@@ -373,16 +407,21 @@ def build_fixture(
             "positions": stage(pos, "int64", [len(pos_vals)], "ro"),
             "slot_mapping": stage(slots, "int64", [batch_b], "ro"),
         }
+        if include_k_out:
+            buffers["k_out"] = stage(bytes(len(oracle["k_out"])), "bf16", [1024 * batch_b], "rw")
+        k_out_arg: Any = "buf:k_out" if include_k_out else {"ptr": 0}
         args_fn = lambda _v: [
             "buf:q_gate", "buf:k_in", "buf:v_in",
-            "buf:q_out", "buf:gate_out", "buf:k_cache", "buf:v_cache",
+            "buf:q_out", k_out_arg, "buf:gate_out", "buf:k_cache", "buf:v_cache",
             "buf:wq", "buf:wk", "buf:cos_sin", "buf:positions", "buf:slot_mapping",
-            {"u32": 12288}, {"u32": 1024}, {"u32": 1024}, {"u32": 6144}, {"u32": 6144},
+            {"u32": 12288}, {"u32": 1024}, {"u32": 1024}, {"u32": 6144}, {"u32": 1024}, {"u32": 6144},
             {"u64": kv_block_stride}, {"u64": kv_slot_stride}, {"u64": 256},
             {"u32": block_size}, {"u32": 64}, {"u32": pos_stride_m}, {"u32": num_slots},
             {"u32": 0}, {"u32": 0}, {"u32": 0}, {"f32": 1e-6},
         ]
         dtypes = {"q_out": "bf16", "gate_out": "bf16", "k_cache": "bf16", "v_cache": "bf16"}
+        if include_k_out:
+            dtypes["k_out"] = "bf16"
 
     elif kid == "paged_gqa_decode":
         block_size = 16
@@ -445,6 +484,165 @@ def build_fixture(
             ]
 
         dtypes = {"out": "bf16"}
+
+    elif kid in ("causal_conv1d_prefill", "gdn_prefill_fused_conv_prep"):
+        toks_per_seq = max(seq_len, 8)
+        total_tokens = batch_b * toks_per_seq
+        if batch_b == 1:
+            qsl_vals = [0, total_tokens]
+        else:
+            # Ragged varlen prefill: short 3-token sequence + remaining sequences
+            rem = total_tokens - 3
+            step = rem // (batch_b - 1)
+            qsl_vals = [0, 3]
+            for s in range(1, batch_b - 1):
+                qsl_vals.append(qsl_vals[-1] + step)
+            qsl_vals.append(total_tokens)
+        qsl_raw = struct.pack(f"<{len(qsl_vals)}i", *qsl_vals)
+        ci_vals = list(range(1, batch_b + 1))
+        ci_raw = struct.pack(f"<{batch_b}i", *ci_vals)
+        has_init_raw = bytes([1 if (s % 2 == 0) else 0 for s in range(batch_b)])
+
+        x_stride = 10240
+        conv_slot_stride = 30720
+        conv_elems = (batch_b + 2) * conv_slot_stride
+        x_raw = ref.det_uniform_bf16(3101 + batch_b, total_tokens * x_stride, -1.5, 1.5)
+        w_raw = ref.det_uniform_bf16(3102, 10240 * 4, -0.5, 0.5)
+        cs_raw = ref.det_uniform_bf16(3103 + batch_b, conv_elems, -1.0, 1.0)
+
+        if kid == "causal_conv1d_prefill":
+            oracle = ref.oracle_causal_conv1d_prefill(
+                x_raw, w_raw, cs_raw, qsl_raw, ci_raw, has_init_raw,
+                total_tokens=total_tokens, x_tok_stride=x_stride, out_tok_stride=x_stride,
+                conv_slot_stride=conv_slot_stride, conv_dim_stride=3, conv_tap_stride=1,
+                pad_slot_id=-1, null_block_id=0, apply_silu=True,
+            )
+            buffers = {
+                "x": stage(x_raw, "bf16", [total_tokens * x_stride], "ro"),
+                "w": stage(w_raw, "bf16", [10240 * 4], "ro"),
+                "conv_state": stage(cs_raw, "bf16", [conv_elems], "rw"),
+                "query_start_loc": stage(qsl_raw, "int32", [len(qsl_vals)], "ro"),
+                "cache_indices": stage(ci_raw, "int32", [batch_b], "ro"),
+                "has_init": stage(has_init_raw, "uint8", [batch_b], "ro"),
+                "out": stage(bytes(len(oracle["out"])), "bf16", [total_tokens * x_stride], "rw"),
+            }
+            args_fn = lambda _v: [
+                "buf:x", "buf:w", "buf:conv_state", "buf:query_start_loc",
+                "buf:cache_indices", "buf:has_init", "buf:out",
+                {"u64": x_stride}, {"u64": x_stride}, {"u64": conv_slot_stride},
+                {"u64": 3}, {"u64": 1}, {"u32": batch_b},
+                {"u32": 1}, {"u32": 1}, {"u32": 1},
+                {"u32": 0xFFFFFFFF}, {"u32": 0}, {"u32": 1},
+            ]
+            dtypes = {"out": "bf16", "conv_state": "bf16"}
+        else:
+            a_raw = ref.det_uniform_bf16(3201 + batch_b, total_tokens * 48, -1.5, 1.5)
+            b_raw = ref.det_uniform_bf16(3202 + batch_b, total_tokens * 48, -1.5, 1.5)
+            A_log_raw = ref.det_uniform_f32(304, 48, -1.0, 0.5)
+            dt_bias_raw = ref.det_uniform_bf16(305, 48, -0.5, 0.5)
+            oracle = ref.oracle_gdn_prefill_fused_conv_prep(
+                x_raw, w_raw, cs_raw, qsl_raw, ci_raw, has_init_raw,
+                a_raw, b_raw, A_log_raw, dt_bias_raw,
+                total_tokens=total_tokens, x_tok_stride=x_stride,
+                conv_slot_stride=conv_slot_stride, conv_dim_stride=3, conv_tap_stride=1,
+                pad_slot_id=-1, null_block_id=0,
+            )
+            buffers = {
+                "x": stage(x_raw, "bf16", [total_tokens * x_stride], "ro"),
+                "w": stage(w_raw, "bf16", [10240 * 4], "ro"),
+                "conv_state": stage(cs_raw, "bf16", [conv_elems], "rw"),
+                "query_start_loc": stage(qsl_raw, "int32", [len(qsl_vals)], "ro"),
+                "cache_indices": stage(ci_raw, "int32", [batch_b], "ro"),
+                "has_init": stage(has_init_raw, "uint8", [batch_b], "ro"),
+                "a": stage(a_raw, "bf16", [total_tokens * 48], "ro"),
+                "b": stage(b_raw, "bf16", [total_tokens * 48], "ro"),
+                "A_log": stage(A_log_raw, "fp32", [48], "ro"),
+                "dt_bias": stage(dt_bias_raw, "bf16", [48], "ro"),
+                "q_out": stage(bytes(len(oracle["q_out"])), "bf16", [total_tokens * 2048], "rw"),
+                "k_out": stage(bytes(len(oracle["k_out"])), "bf16", [total_tokens * 2048], "rw"),
+                "v_out": stage(bytes(len(oracle["v_out"])), "bf16", [total_tokens * 6144], "rw"),
+                "g_out": stage(bytes(len(oracle["g_out"])), "fp32", [total_tokens * 48], "rw"),
+                "beta_out": stage(bytes(len(oracle["beta_out"])), "fp32", [total_tokens * 48], "rw"),
+            }
+            args_fn = lambda _v: [
+                "buf:x", "buf:w", "buf:conv_state", "buf:query_start_loc",
+                "buf:cache_indices", "buf:has_init",
+                "buf:a", "buf:b", "buf:A_log", "buf:dt_bias",
+                "buf:q_out", "buf:k_out", "buf:v_out", "buf:g_out", "buf:beta_out",
+                {"u64": x_stride}, {"u64": 48}, {"u64": 48},
+                {"u64": conv_slot_stride}, {"u64": 3}, {"u64": 1},
+                {"u32": batch_b}, {"u32": 1}, {"u32": 1}, {"u32": 1},
+                {"u32": 0}, {"u32": 0}, {"f32": 1.0},
+                {"u32": 0xFFFFFFFF}, {"u32": 0},
+            ]
+            dtypes = {
+                "conv_state": "bf16",
+                "q_out": "bf16",
+                "k_out": "bf16",
+                "v_out": "bf16",
+                "g_out": "fp32",
+                "beta_out": "fp32",
+            }
+
+    elif kid == "gdn_prefill_post_conv_prep":
+        total_tokens = batch_b * max(seq_len, 8)
+        conv_raw = ref.det_uniform_bf16(3301 + batch_b, total_tokens * 10240, -1.5, 1.5)
+        a_raw = ref.det_uniform_bf16(3302 + batch_b, total_tokens * 48, -1.5, 1.5)
+        b_raw = ref.det_uniform_bf16(3303 + batch_b, total_tokens * 48, -1.5, 1.5)
+        A_log_raw = ref.det_uniform_f32(304, 48, -1.0, 0.5)
+        dt_bias_raw = ref.det_uniform_bf16(305, 48, -0.5, 0.5)
+        oracle = ref.oracle_gdn_prefill_post_conv_prep(
+            conv_raw, a_raw, b_raw, A_log_raw, dt_bias_raw, total_tokens=total_tokens
+        )
+        buffers = {
+            "conv_out": stage(conv_raw, "bf16", [total_tokens * 10240], "ro"),
+            "a": stage(a_raw, "bf16", [total_tokens * 48], "ro"),
+            "b": stage(b_raw, "bf16", [total_tokens * 48], "ro"),
+            "A_log": stage(A_log_raw, "fp32", [48], "ro"),
+            "dt_bias": stage(dt_bias_raw, "bf16", [48], "ro"),
+            "q_out": stage(bytes(len(oracle["q_out"])), "bf16", [total_tokens * 2048], "rw"),
+            "k_out": stage(bytes(len(oracle["k_out"])), "bf16", [total_tokens * 2048], "rw"),
+            "v_out": stage(bytes(len(oracle["v_out"])), "bf16", [total_tokens * 6144], "rw"),
+            "g_out": stage(bytes(len(oracle["g_out"])), "fp32", [total_tokens * 48], "rw"),
+            "beta_out": stage(bytes(len(oracle["beta_out"])), "fp32", [total_tokens * 48], "rw"),
+        }
+        args_fn = lambda _v: [
+            "buf:conv_out", "buf:a", "buf:b", "buf:A_log", "buf:dt_bias",
+            "buf:q_out", "buf:k_out", "buf:v_out", "buf:g_out", "buf:beta_out",
+            {"u64": 10240}, {"u64": 48}, {"u64": 48},
+            {"u32": total_tokens}, {"u32": 1}, {"u32": 0}, {"u32": 0}, {"f32": 1.0},
+        ]
+        dtypes = {
+            "q_out": "bf16",
+            "k_out": "bf16",
+            "v_out": "bf16",
+            "g_out": "fp32",
+            "beta_out": "fp32",
+        }
+
+    elif kid == "gdn_prefill_gating":
+        total_tokens = batch_b * max(seq_len, 8)
+        A_log_raw = ref.det_uniform_f32(304, 48, -1.0, 0.5)
+        a_raw = ref.det_uniform_bf16(3401 + batch_b, total_tokens * 48, -1.5, 1.5)
+        b_raw = ref.det_uniform_bf16(3402 + batch_b, total_tokens * 48, -1.5, 1.5)
+        dt_bias_raw = ref.det_uniform_bf16(305, 48, -0.5, 0.5)
+        oracle = ref.oracle_gdn_prefill_gating(
+            A_log_raw, a_raw, b_raw, dt_bias_raw, total_tokens=total_tokens
+        )
+        buffers = {
+            "A_log": stage(A_log_raw, "fp32", [48], "ro"),
+            "a": stage(a_raw, "bf16", [total_tokens * 48], "ro"),
+            "b": stage(b_raw, "bf16", [total_tokens * 48], "ro"),
+            "dt_bias": stage(dt_bias_raw, "bf16", [48], "ro"),
+            "g_out": stage(bytes(len(oracle["g_out"])), "fp32", [total_tokens * 48], "rw"),
+            "beta_out": stage(bytes(len(oracle["beta_out"])), "fp32", [total_tokens * 48], "rw"),
+        }
+        args_fn = lambda _v: [
+            "buf:A_log", "buf:a", "buf:b", "buf:dt_bias", "buf:g_out", "buf:beta_out",
+            {"u64": 48}, {"u64": 48}, {"u32": total_tokens},
+            {"u32": 0}, {"u32": 1}, {"f32": 1.0}, {"f32": 20.0},
+        ]
+        dtypes = {"g_out": "fp32", "beta_out": "fp32"}
 
     else:
         raise ValueError(f"Unknown workload id: {kid}")

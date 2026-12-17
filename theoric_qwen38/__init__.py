@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from .ext import (
     attn_sigmoid_gate,
+    causal_conv1d_prefill_silu,
     causal_conv1d_update_silu,
     compile_for_arch,
     fused_add_rmsnorm_2in,
@@ -20,6 +21,9 @@ from .ext import (
     fused_add_rmsnorm_3in,
     gated_delta_rule_decode,
     gdn_fused_decode_rmsnorm_silu,
+    gdn_prefill_fused_conv_prep,
+    gdn_prefill_gating,
+    gdn_prefill_post_conv_prep,
     get_ext,
     get_patch_stats,
     install_sglang_qwen38_patch,
@@ -36,7 +40,7 @@ from .ext import (
 )
 from .precompile import precompile
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 patch_vllm = install_vllm_qwen38_patch
 patch_sglang = install_sglang_qwen38_patch
@@ -59,6 +63,10 @@ __all__ = [
     "gated_delta_rule_decode",
     "gdn_fused_decode_rmsnorm_silu",
     "causal_conv1d_update_silu",
+    "causal_conv1d_prefill_silu",
+    "gdn_prefill_fused_conv_prep",
+    "gdn_prefill_post_conv_prep",
+    "gdn_prefill_gating",
     "rmsnorm_gated_silu",
     "qk_rmsnorm_mrope_gate",
     "qkv_rmsnorm_mrope_kvcache",
